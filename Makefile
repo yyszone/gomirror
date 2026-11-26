@@ -6,7 +6,7 @@ MAIN_PKG := ./cmd/gomirror
 
 # Git 元数据存在时：版本 = VERSION_PREFIX.提交总数；源码 ZIP 无 .git 时读取 SOURCE_VERSION。
 VERSION_PREFIX ?= 0.1
-SOURCE_VERSION ?= $(shell if [ -f SOURCE_VERSION ]; then cat SOURCE_VERSION; else echo 0.1.4; fi)
+SOURCE_VERSION ?= $(shell if [ -f SOURCE_VERSION ]; then cat SOURCE_VERSION; else echo 0.1.5; fi)
 BUILD_DATE := $(shell date +%Y%m%d)
 GIT_ROOT := $(shell git rev-parse --show-toplevel 2>/dev/null)
 ifneq ($(strip $(GIT_ROOT)),)
@@ -23,7 +23,7 @@ endif
 LDFLAGS := -s -w -X 'gomirror/internal/app.version=$(VERSION)' -X 'gomirror/internal/app.buildDate=$(BUILD_DATE)' -X 'gomirror/internal/app.commitCount=$(COMMIT_COUNT)' -X 'gomirror/internal/app.gitHash=$(GIT_HASH)' -X 'gomirror/internal/app.gitMessage=$(GIT_MESSAGE)'
 ARM32_GOARM ?= 7
 
-.PHONY: all build run dev test vet check release package linux linux-arm32 linux-armv7 linux-arm64 windows armbian clean help
+.PHONY: all build run dev test vet check release package source-package linux linux-arm32 linux-armv7 linux-arm64 windows armbian clean help
 all: release
 
 build:
@@ -44,7 +44,7 @@ vet:
 
 check: test vet
 
-release: check linux linux-arm32 linux-arm64 windows package
+release: check linux linux-arm32 linux-arm64 windows package source-package
 
 linux:
 	@mkdir -p $(DIST_DIR)
@@ -70,6 +70,9 @@ windows:
 package: linux linux-arm32 linux-arm64 windows
 	./scripts/package.sh "$(VERSION)"
 
+source-package:
+	./scripts/package-source.sh "$(VERSION)"
+
 clean:
 	rm -rf $(BUILD_DIR) $(DIST_DIR)
 
@@ -87,6 +90,7 @@ help:
 	'make linux-arm64     编译 Linux ARM64' \
 	'make armbian         测试并编译 Armbian ARMv7 + ARM64' \
 	'make windows         只编译 Windows x64' \
-	'make package         生成 dist/gomirror-v$(VERSION).zip' \
+	'make package         生成 dist/gomirror-v$(VERSION).zip 运行包' \
+	'make source-package  生成不含二进制/依赖的源码 ZIP' \
 	'make clean           删除 build/ 和 dist/' \
 	'make help            显示帮助'

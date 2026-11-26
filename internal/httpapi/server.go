@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
-	"crypto/subtle"
 	"embed"
 	"encoding/base64"
 	"encoding/binary"
@@ -19,7 +18,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +25,7 @@ import (
 
 	"gomirror/internal/adb"
 	"gomirror/internal/app"
+	"gomirror/internal/opslog"
 	"gomirror/internal/scrcpy"
 	h264stream "gomirror/internal/stream"
 )
@@ -49,7 +48,9 @@ type Config struct {
 type Server struct {
 	cfg          Config
 	adb          adb.Client
-	token        string
+	tokenSalt    []byte
+	tokenHash    []byte
+	logs         *opslog.Logger
 	mu           sync.Mutex
 	sessions     map[string]bool
 	authMu       sync.Mutex
@@ -71,27 +72,29 @@ func New(cfg Config) (*Server, string, error) {
 		cfg.DataDir = "data"
 	}
 	if cfg.MaxSize <= 0 {
-		cfg.MaxSize = 1280
+		cfg.MaxSize = 1600
 	}
 	if cfg.MaxFPS <= 0 {
-		cfg.MaxFPS = 30
+		cfg.MaxFPS = 60
 	}
 	if cfg.BitRate <= 0 {
-		cfg.BitRate = 4_000_000
+		cfg.BitRate = 8_000_000
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
 		return nil, "", err
 	}
-	token := strings.TrimSpace(cfg.Token)
-	if token == "" {
-		b := make([]byte, 24)
-		if _, err := rand.Read(b); err != nil {
-			return nil, "", err
-		}
-		token = hex.EncodeToString(b)
+	salt, tokenHash, initialToken, err := loadOrCreateAuth(cfg.DataDir, strings.TrimSpace(cfg.Token))
+	if err != nil {
+		return nil, "", err
 	}
-	s := &Server{cfg: cfg, adb: adb.Client{Path: adb.FindADB(cfg.ADBPath)}, token: token, sessions: map[string]bool{}, authSessions: map[string]time.Time{}, detailsCache: map[string]deviceCacheEntry{}}
-	return s, token, nil
+	logs, err := opslog.New(filepath.Join(cfg.DataDir, "logs", "gomirror.log"))
+	if err != nil {
+		return nil, "", fmt.Errorf("初始化运行日志失败：%w", err)
+	}
+	s := &Server{cfg: cfg, adb: adb.Client{Path: adb.FindADB(cfg.ADBPath)}, tokenSalt: salt, tokenHash: tokenHash, logs: logs,
+		sessions: map[string]bool{}, authSessions: map[string]time.Time{}, detailsCache: map[string]deviceCacheEntry{}}
+	s.logs.Log("info", "system", "gomirror %s 初始化；ADB 路径：%s", app.Info().Version, s.adb.Path)
+	return s, initialToken, nil
 }
 
 func (s *Server) Handler() http.Handler {
@@ -100,10 +103,71 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/logout", s.handleLogout)
 	mux.HandleFunc("/api/auth", s.handleAuth)
 	mux.HandleFunc("/api/version", s.handleVersion)
-	mux.Handle("/api/", s.auth(s.apiRouter()))
+	mux.Handle("/api/", s.auth(s.logAPIRequests(s.apiRouter())))
 	mux.HandleFunc("/ws/stream", s.handleWS)
 	mux.HandleFunc("/", s.serveWeb)
 	return securityHeaders(mux)
+}
+
+type apiStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *apiStatusWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *apiStatusWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (s *Server) logAPIRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &apiStatusWriter{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		// Ignore high-frequency dashboard polling and the log viewer itself.
+		if r.URL.Path == "/api/devices" || r.URL.Path == "/api/adb/status" || r.URL.Path == "/api/logs" {
+			return
+		}
+		level := "info"
+		if status >= 500 {
+			level = "error"
+		} else if status >= 400 {
+			level = "warn"
+		}
+		serial := r.URL.Query().Get("serial")
+		detail := ""
+		if serial != "" {
+			detail = "，设备=" + serial
+		}
+		s.logs.Log(level, "http", "%s %s -> %d，耗时 %s%s", r.Method, r.URL.Path, status, time.Since(start).Round(time.Millisecond), detail)
+	})
+}
+
+func (s *Server) Log(level, category, format string, args ...any) {
+	if s != nil && s.logs != nil {
+		s.logs.Log(level, category, format, args...)
+	}
+}
+
+func (s *Server) Close() error {
+	if s == nil || s.logs == nil {
+		return nil
+	}
+	return s.logs.Close()
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -118,11 +182,14 @@ func securityHeaders(next http.Handler) http.Handler {
 }
 
 func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") {
+	if r.URL.Path != "/" && r.URL.Path != "/favicon.svg" && !strings.HasPrefix(r.URL.Path, "/assets/") {
 		http.NotFound(w, r)
 		return
 	}
 	name := "web/index.html"
+	if r.URL.Path == "/favicon.svg" {
+		name = "web/favicon.svg"
+	}
 	if r.URL.Path == "/assets/app.js" {
 		name = "web/app.js"
 	}
@@ -138,6 +205,8 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	} else if strings.HasSuffix(name, ".css") {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	} else if strings.HasSuffix(name, ".svg") {
+		w.Header().Set("Content-Type", "image/svg+xml")
 	} else {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	}
@@ -161,6 +230,9 @@ func (s *Server) apiRouter() http.Handler {
 	m.HandleFunc("/api/apps", s.handleApps)
 	m.HandleFunc("/api/app/launch", s.handleLaunchApp)
 	m.HandleFunc("/api/shell", s.handleShell)
+	m.HandleFunc("/api/logs", s.handleLogs)
+	m.HandleFunc("/api/logs/clear", s.handleLogsClear)
+	m.HandleFunc("/api/auth/change-token", s.handleChangeToken)
 	return m
 }
 
@@ -204,21 +276,21 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "请求格式错误"})
 		return
 	}
-	if len(in.Token) != len(s.token) || subtle.ConstantTimeCompare([]byte(in.Token), []byte(s.token)) != 1 {
+	s.authMu.Lock()
+	valid := verifyAuthToken(in.Token, s.tokenSalt, s.tokenHash)
+	s.authMu.Unlock()
+	if !valid {
+		s.logs.Log("warn", "auth", "登录失败：访问令牌不匹配，来源 %s", clientAddress(r))
 		writeJSON(w, 401, map[string]any{"error": "访问令牌不正确"})
 		return
 	}
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
+	sid, err := s.createSession()
+	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": "无法创建登录会话"})
 		return
 	}
-	sid := hex.EncodeToString(b)
-	s.authMu.Lock()
-	s.authSessions[sid] = time.Now().Add(24 * time.Hour)
-	s.authMu.Unlock()
-	secureCookie := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-	http.SetCookie(w, &http.Cookie{Name: "gomirror_session", Value: sid, Path: "/", HttpOnly: true, Secure: secureCookie, SameSite: http.SameSiteStrictMode, MaxAge: 86400})
+	s.setSessionCookie(w, r, sid)
+	s.logs.Log("info", "auth", "登录成功，来源 %s", clientAddress(r))
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -229,10 +301,87 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		s.authMu.Unlock()
 	}
 	http.SetCookie(w, &http.Cookie{Name: "gomirror_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	s.logs.Log("info", "auth", "用户退出登录，来源 %s", clientAddress(r))
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"authenticated": s.authorized(r)})
+}
+
+func (s *Server) handleChangeToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var in struct {
+		CurrentToken string `json:"currentToken"`
+		NewToken     string `json:"newToken"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	in.NewToken = strings.TrimSpace(in.NewToken)
+	if len(in.NewToken) < 6 || len(in.NewToken) > 256 {
+		writeJSON(w, 400, map[string]any{"error": "新令牌长度必须为 6～256 个字符"})
+		return
+	}
+	if in.CurrentToken == in.NewToken {
+		writeJSON(w, 400, map[string]any{"error": "新令牌不能与当前令牌相同"})
+		return
+	}
+	sid, err := newSessionID()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "生成新登录会话失败"})
+		return
+	}
+	state, salt, hash, err := makeAuthState(in.NewToken)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "生成新令牌摘要失败"})
+		return
+	}
+	s.authMu.Lock()
+	if !verifyAuthToken(in.CurrentToken, s.tokenSalt, s.tokenHash) {
+		s.authMu.Unlock()
+		s.logs.Log("warn", "auth", "修改登录令牌失败：当前令牌验证不通过，来源 %s", clientAddress(r))
+		writeJSON(w, 403, map[string]any{"error": "当前登录令牌不正确"})
+		return
+	}
+	if err = writeAuthFile(filepath.Join(s.cfg.DataDir, "auth.json"), state); err != nil {
+		s.authMu.Unlock()
+		s.logs.Log("error", "auth", "持久化新登录令牌失败：%v", err)
+		writeJSON(w, 500, map[string]any{"error": "保存新令牌失败：" + err.Error()})
+		return
+	}
+	s.tokenSalt, s.tokenHash = salt, hash
+	s.authSessions = map[string]time.Time{sid: time.Now().Add(24 * time.Hour)}
+	s.authMu.Unlock()
+	s.setSessionCookie(w, r, sid)
+	s.logs.Log("warn", "auth", "登录令牌已修改；其他浏览器会话已全部注销，来源 %s", clientAddress(r))
+	writeJSON(w, 200, map[string]any{"ok": true, "message": "登录令牌修改成功，当前浏览器保持登录；其他浏览器需要使用新令牌重新登录"})
+}
+
+func (s *Server) createSession() (string, error) {
+	sid, err := newSessionID()
+	if err != nil {
+		return "", err
+	}
+	s.authMu.Lock()
+	s.authSessions[sid] = time.Now().Add(24 * time.Hour)
+	s.authMu.Unlock()
+	return sid, nil
+}
+
+func newSessionID() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, sid string) {
+	secureCookie := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{Name: "gomirror_session", Value: sid, Path: "/", HttpOnly: true, Secure: secureCookie, SameSite: http.SameSiteStrictMode, MaxAge: 86400})
 }
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, app.Info()) }
 
@@ -243,6 +392,7 @@ func (s *Server) handleADBStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	version, err := s.adb.Version()
 	if err != nil {
+		s.logs.Log("warn", "adb", "ADB 不可用（路径 %s）：%v", s.adb.Path, err)
 		writeJSON(w, 200, map[string]any{"available": false, "adb": filepath.Base(s.adb.Path), "path": s.adb.Path,
 			"error": err.Error(), "hint": "未找到可运行的 ADB。请安装 Android Platform Tools，将 adb 加入 PATH，或通过 -adb / ADB 环境变量指定 adb 可执行文件。"})
 		return
@@ -256,9 +406,11 @@ func (s *Server) handleADBStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.adb.StartServer(); err != nil {
+		s.logs.Log("error", "adb", "启动 ADB 服务失败：%v", err)
 		writeJSON(w, 500, map[string]any{"error": "启动 ADB 服务失败：" + err.Error()})
 		return
 	}
+	s.logs.Log("info", "adb", "ADB 服务已启动")
 	writeJSON(w, 200, map[string]any{"ok": true, "message": "ADB 服务已启动，请重新扫描设备"})
 }
 
@@ -271,6 +423,7 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	list, err := s.adb.Devices(ctx)
 	if err != nil {
+		s.logs.Log("error", "adb", "扫描设备失败：%v", err)
 		writeJSON(w, 500, map[string]any{"error": err.Error(), "devices": []adb.Device{}})
 		return
 	}
@@ -319,9 +472,11 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.adb.Connect(in.Serial); err != nil {
+		s.logs.Log("error", "adb", "连接设备 %s 失败：%v", in.Serial, err)
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
+	s.logs.Log("info", "adb", "已发起设备连接：%s", in.Serial)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -342,9 +497,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := s.adb.Pair(strings.TrimSpace(in.Address), strings.TrimSpace(in.Code))
 	if err != nil {
+		s.logs.Log("error", "adb", "无线调试配对失败：%s：%v", in.Address, err)
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
+	s.logs.Log("info", "adb", "无线调试配对成功：%s", in.Address)
 	writeJSON(w, 200, map[string]any{"ok": true, "output": strings.TrimSpace(string(out)), "message": "配对成功。请在手机无线调试页面查看“IP 地址和端口”（不是配对端口），然后回到上方输入该 IP:端口执行连接。"})
 }
 
@@ -393,6 +550,7 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "缺少设备序列号"})
 		return
 	}
+	s.logs.Log("info", "control", "设备 %s 控制操作：%s", in.Serial, in.Action)
 	var args []string
 	switch in.Action {
 	case "tap":
@@ -675,9 +833,11 @@ func (s *Server) handleLaunchApp(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	out, err := s.adb.Run(ctx, in.Serial, "shell", "monkey", "-p", in.Package, "1")
 	if err != nil {
+		s.logs.Log("error", "apps", "设备 %s 启动应用 %s 失败：%v", in.Serial, in.Package, err)
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
+	s.logs.Log("info", "apps", "设备 %s 启动应用：%s", in.Serial, in.Package)
 	writeJSON(w, 200, map[string]any{"ok": true, "output": strings.TrimSpace(string(out))})
 }
 func (s *Server) handleShell(w http.ResponseWriter, r *http.Request) {
@@ -700,12 +860,48 @@ func (s *Server) handleShell(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "命令不能超过 8192 字节"})
 		return
 	}
+	s.logs.Log("info", "shell", "设备 %s 执行 ADB Shell 命令（%d 字符）", in.Serial, len(in.Command))
 	out, err := s.adb.Shell(in.Serial, in.Command, 30*time.Second)
 	if err != nil {
+		s.logs.Log("error", "shell", "设备 %s Shell 执行失败：%v", in.Serial, err)
 		writeJSON(w, 400, map[string]any{"error": err.Error(), "output": string(out)})
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "output": string(out)})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	writeJSON(w, 200, map[string]any{"entries": s.logs.Entries(after, limit)})
+}
+
+func (s *Server) handleLogsClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := s.logs.Clear(); err != nil {
+		writeJSON(w, 500, map[string]any{"error": "清空日志失败：" + err.Error()})
+		return
+	}
+	s.logs.Log("info", "system", "用户清空了运行日志")
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func clientAddress(r *http.Request) string {
+	if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); forwarded != "" {
+		return forwarded
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -752,9 +948,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err = rw.Flush(); err != nil {
 		return
 	}
+	s.logs.Log("info", "stream", "收到投屏连接请求：%s，来源 %s", serial, clientAddress(r))
 	if err = s.streamToWebSocket(r.Context(), conn, serial); err != nil {
+		s.logs.Log("error", "stream", "设备 %s 投屏失败：%v", serial, err)
+		msg, _ := json.Marshal(map[string]string{"type": "error", "error": err.Error()})
 		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-		_ = writeWSClose(conn, 1011, err.Error())
+		_ = writeWSFrame(conn, 1, msg)
+		_ = writeWSClose(conn, 1011, "stream failed; check gomirror logs")
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -767,20 +967,22 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial s
 	s.mu.Lock()
 	if s.sessions[serial] {
 		s.mu.Unlock()
+		s.logs.Log("warn", "stream", "设备 %s 已存在投屏会话，拒绝重复会话", serial)
 		return errors.New("该设备已经在另一个浏览器窗口投屏，请先关闭已有投屏")
 	}
 	s.sessions[serial] = true
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.sessions, serial); s.mu.Unlock() }()
 
-	width, height, _, _ := s.screenDimensions(serial)
+	s.logs.Log("info", "stream", "设备 %s：开始检查屏幕信息并启动 scrcpy-server", serial)
 	session, err := scrcpy.Start(ctx, scrcpy.Config{
 		ADBPath: s.adb.Path, Serial: serial, DataDir: s.cfg.DataDir,
 		MaxSize: s.cfg.MaxSize, MaxFPS: s.cfg.MaxFPS, BitRate: s.cfg.BitRate,
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("设备 %s scrcpy 会话初始化失败：%w", serial, err)
 	}
+	s.logs.Log("info", "stream", "设备 %s：scrcpy 视频和控制通道已建立", serial)
 	defer session.Close()
 	// Canceling the browser's WebSocket read loop must also interrupt a blocked
 	// video read immediately, even on a static screen or slow encoder.
@@ -794,12 +996,12 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial s
 		}
 	}()
 
-	st := &stream{adb: s.adb, serial: serial, width: width, height: height, session: session,
+	st := &stream{adb: s.adb, serial: serial, session: session, logs: s.logs,
 		controller: &scrcpy.Controller{Conn: session.Control}}
 	out := &wsOutput{conn: ws}
 	go func() { readWSMessages(ctx, ws, st, out); cancel() }()
 	go func() {
-		_ = session.ReadDeviceMessages(ctx,
+		readErr := session.ReadDeviceMessages(ctx,
 			func(value string) {
 				p, _ := json.Marshal(map[string]string{"type": "clipboard", "text": value})
 				_ = out.send(1, p)
@@ -809,17 +1011,34 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial s
 				_ = out.send(1, p)
 			},
 		)
+		if readErr != nil && !errors.Is(readErr, context.Canceled) {
+			s.logs.Log("warn", "control", "设备 %s 控制回传通道结束：%v", serial, readErr)
+		}
 	}()
-	return h264stream.PumpScrcpy(ctx, session.Video, h264SocketSink{out: out})
+	err = h264stream.PumpScrcpy(ctx, session.Video, h264SocketSink{out: out, stream: st})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		detail := session.Diagnostics()
+		if detail != "" {
+			err = fmt.Errorf("%w；诊断信息：%s", err, detail)
+		}
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		s.logs.Log("error", "stream", "设备 %s 视频流中断：%v", serial, err)
+	} else {
+		s.logs.Log("info", "stream", "设备 %s 投屏连接已结束", serial)
+	}
+	return err
 }
 
 type stream struct {
 	adb        adb.Client
 	serial     string
+	dimMu      sync.RWMutex
 	width      int
 	height     int
 	session    *scrcpy.Session
 	controller *scrcpy.Controller
+	logs       *opslog.Logger
 }
 
 func (st *stream) run(args ...string) error {
@@ -827,31 +1046,23 @@ func (st *stream) run(args ...string) error {
 	return err
 }
 
-func (s *Server) screenDimensions(serial string) (screenW, screenH, videoW, videoH int) {
-	out, err := s.adb.RunTimeout(serial, 5*time.Second, "shell", "wm", "size")
-	if err != nil {
-		return 0, 0, 0, 0
-	}
-	re := regexp.MustCompile(`(?i)(?:Physical|Override) size:\s*(\d+)x(\d+)`)
-	matches := re.FindAllStringSubmatch(string(out), -1)
-	if len(matches) == 0 {
-		return 0, 0, 0, 0
-	}
-	last := matches[len(matches)-1]
-	screenW, _ = strconv.Atoi(last[1])
-	screenH, _ = strconv.Atoi(last[2])
-	videoW, videoH = screenW, screenH
-	if s.cfg.MaxSize > 0 && max(videoW, videoH) > s.cfg.MaxSize {
-		scale := float64(s.cfg.MaxSize) / float64(max(videoW, videoH))
-		videoW = max(2, int(float64(videoW)*scale)&^1)
-		videoH = max(2, int(float64(videoH)*scale)&^1)
-	}
-	return
+type h264SocketSink struct {
+	out    *wsOutput
+	stream *stream
 }
 
-type h264SocketSink struct{ out *wsOutput }
-
 func (s h264SocketSink) Session(width, height int) error {
+	// Use the dimensions of the actual scrcpy video stream for touch mapping.
+	// `wm size` reports the physical orientation on some Android builds and
+	// becomes transposed after rotation, making clicks land at the wrong place.
+	if s.stream != nil {
+		s.stream.dimMu.Lock()
+		s.stream.width, s.stream.height = width, height
+		s.stream.dimMu.Unlock()
+		if s.stream.logs != nil {
+			s.stream.logs.Log("info", "control", "设备 %s 触控坐标尺寸已同步为视频尺寸 %dx%d", s.stream.serial, width, height)
+		}
+	}
 	var meta [8]byte
 	binary.BigEndian.PutUint32(meta[0:4], uint32(width))
 	binary.BigEndian.PutUint32(meta[4:8], uint32(height))
@@ -965,6 +1176,9 @@ func readWSMessages(ctx context.Context, ws net.Conn, st *stream, out *wsOutput)
 			continue
 		}
 		if err := handleADBControl(ctx, st, &cmd); err != nil {
+			if st.logs != nil {
+				st.logs.Log("error", "control", "设备 %s 控制指令失败（%s/%s）：%v", st.serial, cmd.Type, cmd.Action, err)
+			}
 			msg, _ := json.Marshal(map[string]string{"type": "error", "error": err.Error()})
 			if out.send(1, msg) != nil {
 				return
@@ -997,18 +1211,21 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 	}
 	switch c.Type {
 	case "touch":
-		if st.width <= 0 || st.height <= 0 {
-			return errors.New("手机屏幕尺寸尚未就绪")
+		st.dimMu.RLock()
+		screenW, screenH := st.width, st.height
+		st.dimMu.RUnlock()
+		if screenW <= 0 || screenH <= 0 {
+			return errors.New("手机视频尺寸尚未就绪，请等待画面出现后再操作")
 		}
 		vw, vh := c.Width, c.Height
 		if vw <= 0 {
-			vw = st.width
+			vw = screenW
 		}
 		if vh <= 0 {
-			vh = st.height
+			vh = screenH
 		}
-		x := clamp(c.X*st.width/max(1, vw), 0, st.width-1)
-		y := clamp(c.Y*st.height/max(1, vh), 0, st.height-1)
+		x := clamp(c.X*screenW/max(1, vw), 0, screenW-1)
+		y := clamp(c.Y*screenH/max(1, vh), 0, screenH-1)
 		action := byte(2)
 		switch c.Action {
 		case "down":
@@ -1022,7 +1239,7 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 		default:
 			return errors.New("未知触摸动作")
 		}
-		return ctrl.Touch(action, x, y, st.width, st.height)
+		return ctrl.Touch(action, x, y, screenW, screenH)
 	case "key":
 		code, ok := androidKeyCode(c.Key)
 		if !ok {
@@ -1064,19 +1281,22 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 	case "clipboard-set":
 		return ctrl.SetClipboard(uint64(time.Now().UnixNano()), c.Text, true)
 	case "scroll":
-		if st.width <= 0 || st.height <= 0 {
-			return errors.New("手机屏幕尺寸尚未就绪")
+		st.dimMu.RLock()
+		screenW, screenH := st.width, st.height
+		st.dimMu.RUnlock()
+		if screenW <= 0 || screenH <= 0 {
+			return errors.New("手机视频尺寸尚未就绪")
 		}
 		vw, vh := c.Width, c.Height
 		if vw <= 0 {
-			vw = st.width
+			vw = screenW
 		}
 		if vh <= 0 {
-			vh = st.height
+			vh = screenH
 		}
-		x := clamp(c.X*st.width/max(1, vw), 0, st.width-1)
-		y := clamp(c.Y*st.height/max(1, vh), 0, st.height-1)
-		return ctrl.Scroll(x, y, st.width, st.height, c.HScroll, c.VScroll)
+		x := clamp(c.X*screenW/max(1, vw), 0, screenW-1)
+		y := clamp(c.Y*screenH/max(1, vh), 0, screenH-1)
+		return ctrl.Scroll(x, y, screenW, screenH, c.HScroll, c.VScroll)
 	case "show_touches":
 		v := "0"
 		if c.On {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,5 +93,172 @@ func TestLoginAndVersionEndpoints(t *testing.T) {
 	}
 	if !strings.Contains(string(page), "连接手机") || !strings.Contains(string(page), "无线调试") {
 		t.Fatal("device page is missing ADB connection help")
+	}
+	if !strings.Contains(string(page), "运行日志") || !strings.Contains(string(page), "修改登录令牌") {
+		t.Fatal("page is missing operation log or token settings")
+	}
+	faviconResp, err := http.Get(server.URL + "/favicon.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer faviconResp.Body.Close()
+	if faviconResp.StatusCode != http.StatusOK || !strings.Contains(faviconResp.Header.Get("Content-Type"), "image/svg+xml") {
+		t.Fatalf("favicon response invalid: status=%d content-type=%q", faviconResp.StatusCode, faviconResp.Header.Get("Content-Type"))
+	}
+}
+
+func TestChangeLoginTokenPersistsAndRevokesOtherSessions(t *testing.T) {
+	dataDir := t.TempDir()
+	adbPath := filepath.Join(t.TempDir(), "adb-not-installed")
+	s, _, err := New(Config{Listen: "127.0.0.1:0", DataDir: dataDir, Token: "initial-token-for-tests", ADBPath: adbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+
+	login := func(token string) (*http.Response, error) {
+		return http.Post(server.URL+"/api/login", "application/json", strings.NewReader(`{"token":"`+token+`"}`))
+	}
+	first, err := login("initial-token-for-tests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.StatusCode != http.StatusOK {
+		t.Fatalf("initial login status=%d", first.StatusCode)
+	}
+	cookie := first.Cookies()[0]
+	first.Body.Close()
+
+	body := `{"currentToken":"initial-token-for-tests","newToken":"abc123"}`
+	req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/auth/change-token", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(cookie)
+	changed, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(changed.Body)
+		changed.Body.Close()
+		t.Fatalf("change status=%d body=%s", changed.StatusCode, b)
+	}
+	newCookies := changed.Cookies()
+	changed.Body.Close()
+	if len(newCookies) == 0 {
+		t.Fatal("changing token must refresh the current browser session cookie")
+	}
+	oldSessionReq, _ := http.NewRequest(http.MethodGet, server.URL+"/api/auth", nil)
+	oldSessionReq.AddCookie(cookie)
+	oldSessionResp, err := http.DefaultClient.Do(oldSessionReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldSessionState struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	if err := json.NewDecoder(oldSessionResp.Body).Decode(&oldSessionState); err != nil {
+		t.Fatal(err)
+	}
+	oldSessionResp.Body.Close()
+	if oldSessionState.Authenticated {
+		t.Fatal("old browser session must be revoked after token change")
+	}
+	newSessionReq, _ := http.NewRequest(http.MethodGet, server.URL+"/api/auth", nil)
+	newSessionReq.AddCookie(newCookies[0])
+	newSessionResp, err := http.DefaultClient.Do(newSessionReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newSessionState struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	if err := json.NewDecoder(newSessionResp.Body).Decode(&newSessionState); err != nil {
+		t.Fatal(err)
+	}
+	newSessionResp.Body.Close()
+	if !newSessionState.Authenticated {
+		t.Fatal("current browser session should remain authenticated")
+	}
+
+	oldLogin, err := login("initial-token-for-tests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oldLogin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old token should be rejected, got %d", oldLogin.StatusCode)
+	}
+	oldLogin.Body.Close()
+	newLogin, err := login("abc123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newLogin.StatusCode != http.StatusOK {
+		t.Fatalf("new token should login, got %d", newLogin.StatusCode)
+	}
+	newLogin.Body.Close()
+
+	// A new process loading the same data directory must accept the changed token.
+	s2, initial, err := New(Config{Listen: "127.0.0.1:0", DataDir: dataDir, Token: "ignored-config-token", ADBPath: adbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if initial != "" {
+		t.Fatalf("existing token must not be re-exposed at startup: %q", initial)
+	}
+	server2 := httptest.NewServer(s2.Handler())
+	defer server2.Close()
+	persisted, err := http.Post(server2.URL+"/api/login", "application/json", strings.NewReader(`{"token":"abc123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.StatusCode != http.StatusOK {
+		t.Fatalf("persisted new token should login after restart, got %d", persisted.StatusCode)
+	}
+	persisted.Body.Close()
+
+	authFile, err := os.ReadFile(filepath.Join(dataDir, "auth.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(authFile), "abc123") || strings.Contains(string(authFile), "initial-token-for-tests") {
+		t.Fatal("auth.json must store only a salted password hash, never a plaintext token")
+	}
+}
+
+func TestAuthenticatedLogsEndpoint(t *testing.T) {
+	s, _, err := New(Config{DataDir: t.TempDir(), Token: "test-token-for-log-api", ADBPath: filepath.Join(t.TempDir(), "missing-adb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	login, err := http.Post(server.URL+"/api/login", "application/json", strings.NewReader(`{"token":"test-token-for-log-api"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := login.Cookies()
+	login.Body.Close()
+	req, _ := http.NewRequest(http.MethodGet, server.URL+"/api/logs?limit=10", nil)
+	req.AddCookie(cookies[0])
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("logs status=%d", resp.StatusCode)
+	}
+	var result struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Entries) == 0 {
+		t.Fatal("server startup log should be visible")
 	}
 }

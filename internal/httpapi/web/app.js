@@ -2,7 +2,7 @@
   'use strict';
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
-  const state = { devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', fpsFrames: 0, fpsAt: 0, fpsTimer: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null };
+  const state = { devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', fpsFrames: 0, fpsAt: 0, fpsTimer: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null };
   const canvas = $('#screen-canvas');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
@@ -26,6 +26,58 @@
   async function checkAuth() { try { const r = await fetch('/api/auth', {credentials:'same-origin'}); const j = await r.json(); if (j.authenticated) showApp(); else showLogin(); } catch { showLogin('无法连接 gomirror 服务。'); } }
   $('#login-form').addEventListener('submit', async e => { e.preventDefault(); const btn = $('button', e.currentTarget); btn.disabled = true; try { await api('/api/login', { method:'POST', body:JSON.stringify({token:$('#token').value}) }); $('#token').value=''; showApp(); } catch(err) { $('#login-error').textContent = err.message; } finally { btn.disabled=false; } });
   $('#logout').addEventListener('click', async () => { try { await api('/api/logout',{method:'POST'}); } catch {} showLogin('已退出登录。'); });
+
+  function showModal(id) { const el = document.getElementById(id); if (el) el.classList.remove('hidden'); }
+  function hideModal(id) { const el = document.getElementById(id); if (el) el.classList.add('hidden'); }
+  $$('[data-close-modal]').forEach(b => b.addEventListener('click', () => hideModal(b.dataset.closeModal)));
+  $$('.modal').forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.add('hidden'); }));
+
+  let logsTimer = 0;
+  async function loadLogs() {
+    const list = $('#logs-list');
+    if (!list) return;
+    try {
+      const r = await api('/api/logs?limit=500');
+      const entries = r.entries || [];
+      $('#logs-count').textContent = `${entries.length} 条记录`;
+      list.innerHTML = entries.length ? entries.map(e => `<div class="log-row"><span class="log-time">${esc(new Date(e.time).toLocaleString())}</span><span class="log-level ${esc(e.level)}">${esc(e.level)}</span><span class="log-category">${esc(e.category)}</span><span class="log-message">${esc(e.message)}</span></div>`).join('') : '<div class="log-empty">暂无日志。连接设备或进行操作后，日志会显示在这里。</div>';
+      list.scrollTop = list.scrollHeight;
+    } catch (e) {
+      list.innerHTML = `<div class="log-empty">读取日志失败：${esc(e.message)}</div>`;
+    }
+  }
+  function startLogsAutoRefresh() {
+    clearInterval(logsTimer);
+    if ($('#logs-auto').checked) logsTimer = setInterval(() => { if (!$('#logs-modal').classList.contains('hidden')) loadLogs(); }, 2500);
+  }
+  $('#open-logs').addEventListener('click', () => { showModal('logs-modal'); loadLogs(); startLogsAutoRefresh(); });
+  $('#logs-refresh').addEventListener('click', loadLogs);
+  $('#logs-auto').addEventListener('change', startLogsAutoRefresh);
+  $('#logs-clear').addEventListener('click', async () => {
+    if (!confirm('确定清空 gomirror 运行日志吗？')) return;
+    try { await api('/api/logs/clear', {method:'POST'}); await loadLogs(); toast('运行日志已清空','success'); }
+    catch (e) { toast(`清空日志失败：${e.message}`,'error'); }
+  });
+
+  $('#open-security').addEventListener('click', () => { $('#token-change-error').textContent=''; $('#token-change-form').reset(); showModal('security-modal'); $('#current-token').focus(); });
+  $('#token-change-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const currentToken = $('#current-token').value;
+    const newToken = $('#new-token').value;
+    const confirmToken = $('#confirm-token').value;
+    const error = $('#token-change-error');
+    const button = $('button[type="submit"]', e.currentTarget);
+    error.textContent = '';
+    if (newToken.length < 6) { error.textContent = '新令牌至少需要 6 个字符。'; return; }
+    if (newToken !== confirmToken) { error.textContent = '两次输入的新令牌不一致。'; return; }
+    button.disabled = true; button.textContent = '正在保存…';
+    try {
+      const r = await api('/api/auth/change-token', {method:'POST', body:JSON.stringify({currentToken,newToken})});
+      hideModal('security-modal'); $('#token-change-form').reset(); toast(r.message || '登录令牌修改成功','success');
+      if (!$('#logs-modal').classList.contains('hidden')) loadLogs();
+    } catch (err) { error.textContent = err.message; toast(`修改登录令牌失败：${err.message}`,'error'); }
+    finally { button.disabled = false; button.textContent = '保存新令牌'; }
+  });
 
   function renderDevices() {
     const online = state.devices.filter(d => d.state === 'device').length;
@@ -147,9 +199,9 @@
     const ws = new WebSocket(`${proto}//${location.host}/ws/stream?serial=${encodeURIComponent(serial)}`);
     ws.binaryType='arraybuffer'; state.ws=ws;
     ws.onopen=()=>{ $('#stream-state').innerHTML='<i class="status-dot amber"></i>已连接，等待视频'; clearInterval(state.heartbeat); state.heartbeat=setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping'}));},20000); };
-    ws.onmessage=e=>{ if(e.data instanceof ArrayBuffer) processVideoPacket(new Uint8Array(e.data)); else if(typeof e.data==='string'){try{const m=JSON.parse(e.data);if(m.error)toast(m.error,'error');if(m.type==='clipboard'){ $('#device-text').value=m.text||''; toast('已读取手机剪贴板','success'); }if(m.type==='clipboard-ack')toast('剪贴板已同步到手机','success');}catch{}} };
-    ws.onerror=()=>{ $('#screen-placeholder b').textContent='视频连接异常'; $('#screen-placeholder small').textContent='检查 ADB 连接、手机授权、无线网络和服务端日志；首次运行需要联网下载 scrcpy-server。'; };
-    ws.onclose=e=>{ clearInterval(state.heartbeat); if(state.ws===ws){ state.ws=null; closeDecoder(); if(state.serial){ $('#stream-state').innerHTML='<i class="status-dot red"></i>投屏已断开'; if(e.reason) { $('#screen-placeholder b').textContent='投屏启动失败'; $('#screen-placeholder small').textContent=e.reason; toast(e.reason,'error'); } }} };
+    ws.onmessage=e=>{ if(e.data instanceof ArrayBuffer) processVideoPacket(new Uint8Array(e.data)); else if(typeof e.data==='string'){try{const m=JSON.parse(e.data);if(m.error){state.streamError=m.error;$('#screen-placeholder').classList.remove('hidden');$('#screen-placeholder b').textContent='投屏启动失败';$('#screen-placeholder small').textContent=m.error;toast(m.error,'error');if(!$('#logs-modal').classList.contains('hidden'))loadLogs();}if(m.type==='clipboard'){ $('#device-text').value=m.text||''; toast('已读取手机剪贴板','success'); }if(m.type==='clipboard-ack')toast('剪贴板已同步到手机','success');}catch{}} };
+    ws.onerror=()=>{ $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='视频连接异常'; $('#screen-placeholder small').textContent='WebSocket 连接中断。查看右上角“运行日志”获取 ADB 与 scrcpy-server 的完整错误。'; };
+    ws.onclose=e=>{ clearInterval(state.heartbeat); if(state.ws===ws){ state.ws=null; closeDecoder(); if(state.serial){ $('#stream-state').innerHTML='<i class="status-dot red"></i>投屏已断开'; const detail=state.streamError||e.reason; if(detail) { $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='投屏启动失败'; $('#screen-placeholder small').textContent=detail; if(!state.streamError)toast(detail,'error'); } if(!$('#logs-modal').classList.contains('hidden'))loadLogs(); }} };
     state.fpsFrames=0; state.fpsAt=performance.now(); clearInterval(state.fpsTimer); state.fpsTimer=setInterval(()=>{const now=performance.now();const secs=(now-state.fpsAt)/1000;const fps=secs>0?Math.round(state.fpsFrames/secs):0;$('#screen-fps').textContent=`${fps} FPS`;state.fpsFrames=0;state.fpsAt=now;},1000);
   }
 
@@ -215,7 +267,10 @@
     if(!state.decoder||state.decoder.state!=='configured')return;
     if(state.waitingKey&&!key)return;
     if(key)state.waitingKey=false;
-    if(state.decoder.decodeQueueSize>10){state.waitingKey=true;return;}
+    // Keep the decoder queue short. H.264 delta frames depend on earlier
+    // reference frames, so when overloaded we resume at the next keyframe
+    // rather than feeding the decoder a broken reference chain.
+    if(state.decoder.decodeQueueSize>6){state.waitingKey=true;return;}
     try { state.decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Number.isFinite(timestamp)?timestamp:0,data:toAVCC(payload)})); }
     catch(e){ if(key)state.waitingKey=false; else state.waitingKey=true; }
   }
@@ -245,10 +300,38 @@
   $('#stay-awake').addEventListener('click',e=>{const enabled=e.currentTarget.dataset.enabled!=='1';e.currentTarget.dataset.enabled=enabled?'1':'0';e.currentTarget.textContent=enabled?'取消保持亮屏':'保持亮屏';control('stay_awake',{enabled});});
 
   function canvasPoint(e){const r=canvas.getBoundingClientRect();const w=state.screenWidth||canvas.width;const h=state.screenHeight||canvas.height;return {x:Math.max(0,Math.min(w-1,Math.round((e.clientX-r.left)/r.width*w))),y:Math.max(0,Math.min(h-1,Math.round((e.clientY-r.top)/r.height*h))),width:w,height:h};}
-  canvas.addEventListener('pointerdown',e=>{if(!canvas.width||!canvas.height)return;canvas.focus();canvas.setPointerCapture?.(e.pointerId);if(e.button===2){sendControl({type:'button',action:'back'});e.preventDefault();return;}if(e.button===1){sendControl({type:'button',action:'home'});e.preventDefault();return;}const p=canvasPoint(e);state.pointer={...p,id:e.pointerId};sendControl({type:'touch',action:'down',...p});e.preventDefault();});
-  canvas.addEventListener('pointermove',e=>{if(!state.pointer||state.pointer.id!==e.pointerId)return;const p=canvasPoint(e);if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)<2)return;state.pointer={...p,id:e.pointerId};sendControl({type:'touch',action:'move',...p});e.preventDefault();});
-  canvas.addEventListener('pointerup',e=>{if(!state.pointer||state.pointer.id!==e.pointerId)return;const p=canvasPoint(e);sendControl({type:'touch',action:'up',...p});state.pointer=null;e.preventDefault();});
-  canvas.addEventListener('pointercancel',e=>{if(state.pointer&&state.pointer.id===e.pointerId){sendControl({type:'touch',action:'cancel',...state.pointer});state.pointer=null;}});
+  canvas.addEventListener('pointerdown',e=>{
+    if(!canvas.width||!canvas.height||!state.ws||state.ws.readyState!==WebSocket.OPEN)return;
+    canvas.focus();
+    try{canvas.setPointerCapture(e.pointerId);}catch{}
+    if(e.button===2){sendControl({type:'button',action:'back'});e.preventDefault();return;}
+    if(e.button===1){sendControl({type:'button',action:'home'});e.preventDefault();return;}
+    const p=canvasPoint(e);
+    if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:e.pointerId};
+    e.preventDefault();
+  });
+  canvas.addEventListener('pointermove',e=>{
+    if(!state.pointer||state.pointer.id!==e.pointerId)return;
+    // Browsers may coalesce high-rate pen/touch events. Forward the newest
+    // sample so swipes remain smooth without flooding the WebSocket.
+    const samples=e.getCoalescedEvents?e.getCoalescedEvents():[e];
+    const sample=samples[samples.length-1]||e;
+    const p=canvasPoint(sample);
+    if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)<1)return;
+    if(sendControl({type:'touch',action:'move',...p}))state.pointer={...p,id:e.pointerId};
+    e.preventDefault();
+  });
+  function finishPointer(e,action='up'){
+    if(!state.pointer||state.pointer.id!==e.pointerId)return;
+    const p=canvasPoint(e);
+    sendControl({type:'touch',action,...p});
+    state.pointer=null;
+    try{if(canvas.hasPointerCapture(e.pointerId))canvas.releasePointerCapture(e.pointerId);}catch{}
+    e.preventDefault();
+  }
+  canvas.addEventListener('pointerup',e=>finishPointer(e,'up'));
+  canvas.addEventListener('pointercancel',e=>finishPointer(e,'cancel'));
+  canvas.addEventListener('lostpointercapture',e=>{if(state.pointer&&state.pointer.id===e.pointerId){sendControl({type:'touch',action:'cancel',...state.pointer});state.pointer=null;}});
   canvas.addEventListener('contextmenu',e=>e.preventDefault());
   canvas.addEventListener('wheel',e=>{e.preventDefault();const p=canvasPoint(e);sendControl({type:'scroll',...p,hScroll:e.deltaX/120,vScroll:e.deltaY/120});},{passive:false});
   document.addEventListener('keydown',e=>{if(!state.serial||!$('#control-page').classList.contains('active-page'))return;const active=document.activeElement;if(active&&['INPUT','TEXTAREA','BUTTON'].includes(active.tagName)&&active!==canvas)return;if(e.metaKey && !['c','v','x','a','z'].includes(e.key.toLowerCase()))return;if(e.altKey&&!e.ctrlKey)return;const ignore=['F5','F12'];if(ignore.includes(e.key))return;if(isRemoteKey(e.key)){e.preventDefault();sendControl({type:'key',action:'down',key:e.key,metaState:(e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0)});}});

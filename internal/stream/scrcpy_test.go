@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"strings"
 	"testing"
 )
 
@@ -61,5 +62,12 @@ func TestPumpScrcpyPacketMetadata(t *testing.T) {
 func TestPumpScrcpyRejectsNonH264(t *testing.T) {
 	if err := PumpScrcpy(context.Background(), bytes.NewReader([]byte("h265")), &testSink{}); err == nil {
 		t.Fatal("expected codec error")
+	}
+}
+
+func TestPumpScrcpyExplainsEOFBeforeCodecHeader(t *testing.T) {
+	err := PumpScrcpy(context.Background(), bytes.NewReader(nil), &testSink{})
+	if err == nil || !strings.Contains(err.Error(), "只收到 0/4 字节") {
+		t.Fatalf("expected detailed EOF diagnostic, got %v", err)
 	}
 }

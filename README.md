@@ -5,13 +5,15 @@
 ## 设计目标
 
 - **流畅投屏**：H.264 硬件编码（由 Android 设备决定）+ WebCodecs 解码（由浏览器/显卡决定），不在 Go 服务端进行视频解码或转码。
-- **修复 ADB forward 端口冲突**：不再由 Go 随机生成本机端口，使用 `adb forward tcp:0 localabstract:scrcpy_xxxxxxxx` 让 ADB 自己分配空闲端口；关闭会话时精确删除本次转发。
+- **修复 ADB forward 端口冲突与视频头 EOF**：使用 `adb forward tcp:0` 让 ADB 自己分配空闲端口；启动 Android scrcpy-server 时明确启用 `tunnel_forward=true`，并轮询 `/proc/net/unix` 确认 `scrcpy_<会话ID>` 监听 socket 已就绪，再建立视频和控制连接；关闭会话时精确删除本次转发。
 - **首启自动准备 scrcpy-server**：首次投屏自动从官方 GitHub Release 下载 scrcpy-server v5.0.1，校验 SHA-256 后缓存并推送到手机。用户不需要手动下载或把 JAR 放进 ZIP。
 - **单个 Go 服务**：前后端静态资源嵌入 Go 程序；不需要 Node.js、FFmpeg、Docker 或独立视频服务。
 - **多设备**：自动发现 ADB USB/无线设备，设备卡片显示 IP、型号、Android 版本、分辨率和电量。
 - **常用控制**：触摸/拖动/滚轮、键盘输入、返回/主页/最近任务、电源、音量、通知栏、快捷设置、剪贴板、截图。
 - **设备工具**：ADB Shell、文件浏览/上传/下载、APK 安装、第三方应用列表和启动。
 - **低内存**：视频通道逐帧读取，服务端不缓存整段视频；文件下载流式传输，上传按 32 MiB 内存阈值临时落盘。
+- **运行日志**：网页右上角可查看日志，记录 ADB 连接、投屏启动阶段、scrcpy-server 错误、控制操作、Shell 操作和 API 请求；日志持久化到 `data/logs/gomirror.log`，内存最多保留 500 条，文件超过 5 MiB 自动轮转。
+- **修改登录令牌**：网页右上角可使用当前令牌更换新令牌。令牌使用 PBKDF2-SHA256 摘要保存到 `data/auth.json`，不会以明文写入日志；修改后其他浏览器会话失效。
 
 ## 目录结构
 
@@ -25,11 +27,14 @@ gomirror/
 │   ├── httpapi/              # HTTP API、登录鉴权、WebSocket 接入
 │   │   └── web/              # 浏览器页面、CSS、JavaScript（嵌入二进制）
 │   ├── scrcpy/               # scrcpy-server 自动下载、校验、部署、ADB 转发、控制协议
-│   └── stream/               # scrcpy H.264 流协议解析与帧转发
-├── scripts/                  # 发布 ZIP 脚本
-├── Makefile                  # 测试、交叉编译、版本注入、打包
+│   ├── stream/               # scrcpy H.264 流协议解析与帧转发
+│   └── opslog/               # 运行日志、文件轮转与操作记录
+├── scripts/                  # 运行包与源码包发布脚本
+├── Makefile                  # 测试、交叉编译、版本注入、运行包/源码包打包
 ├── SOURCE_VERSION            # 无 .git 源码包的版本回退值
-└── config.example.env        # 环境变量示例
+├── config.example.env        # 环境变量示例
+├── LICENSE                   # 项目许可证
+└── THIRD_PARTY_NOTICES.md    # 第三方组件声明
 ```
 
 ## 编译
@@ -55,8 +60,9 @@ dist/
 ├── gomirror-linux-armv7
 ├── gomirror-linux-arm64
 ├── gomirror-windows-amd64.exe
-├── gomirror-v<版本>.zip
-└── gomirror-v<版本>/        # 发布 ZIP 的暂存目录
+├── gomirror-v<版本>.zip            # 可直接运行的二进制包
+├── gomirror-v<版本>-source.zip      # 轻量源码包，不含 exe/JAR/ADB
+└── gomirror-v<版本>/               # 运行包暂存目录
 ```
 
 仅编译指定平台：
@@ -66,6 +72,7 @@ make linux
 make windows
 make linux-arm32
 make linux-arm64
+make source-package  # 只生成轻量源码 ZIP
 ```
 
 当前平台开发运行：
@@ -85,9 +92,9 @@ make clean
 
 ### 版本号
 
-- Git 仓库：`VERSION_PREFIX.提交总数`，例如 `0.1.4`；底部显示版本、短 Git Hash 和构建日期。
-- 源码 ZIP 不包含 `.git`：从 `SOURCE_VERSION` 读取版本。
-- 可以覆盖：`make SOURCE_VERSION=0.1.5` 或 `make VERSION_PREFIX=0.2`。
+- Git 仓库：`VERSION_PREFIX.提交总数`，例如 `0.1.5`；底部显示版本、短 Git Hash 和构建日期。
+- 源码 ZIP 不包含 `.git`：从 `SOURCE_VERSION` 读取版本；当前源码归档版本为 `0.1.5`。
+- 可以覆盖：`make SOURCE_VERSION=0.1.6` 或 `make VERSION_PREFIX=0.2`。
 
 ## 运行
 
@@ -120,13 +127,15 @@ chmod +x dist/gomirror-linux-amd64
 .\dist\gomirror-windows-amd64.exe -adb "D:\Android\platform-tools\adb.exe"
 ```
 
-启动后控制台会显示随机访问令牌。浏览器打开：
+首次启动时控制台会显示随机访问令牌；令牌摘要保存在 `data/auth.json`，后续重启不会重复显示明文。浏览器打开：
 
 ```text
 http://电脑IP:17890
 ```
 
-登录时粘贴控制台令牌。默认数据目录为当前工作目录下的 `data/`，scrcpy-server 下载缓存位于 `data/scrcpy/`。
+登录时粘贴首次启动时显示的令牌。登录后可点网页右上角“修改登录令牌”，输入当前令牌并设置新令牌（6～256 个字符）。默认数据目录为当前工作目录下的 `data/`，scrcpy-server 下载缓存位于 `data/scrcpy/`，运行日志位于 `data/logs/gomirror.log`。
+
+忘记令牌时，先停止 gomirror，备份并删除 `data/auth.json`，再重新启动，程序会生成并显示一个新的初始令牌。不要把 `data/auth.json` 暴露到 Web 根目录。
 
 ## 连接手机
 
@@ -165,6 +174,27 @@ adb connect 手机IP:5555
 - **offline**：设备已被发现但 ADB 会话不可用，重新插拔 USB 或在手机无线调试页面关闭再开启。
 - **failed to connect**：核对 IP 和端口；Android 11+ 要使用无线调试主页面显示的连接端口，不要误用配对端口。
 - **列表没有设备**：确认电脑端 ADB 能执行 `adb devices -l`，确认手机和服务器之间网络互通。
+
+## 运行日志与登录令牌管理
+
+页面右上角提供“运行日志”和“修改登录令牌”入口。
+
+- 运行日志包括 ADB / 无线连接、设备操作、文件和 APK 操作、Shell 调用、scrcpy-server 启动过程、视频头读取错误和 WebSocket 断开原因。
+- 日志可在页面刷新或清空，服务端同时写入 `data/logs/gomirror.log`；日志中不会记录登录令牌或剪贴板正文。
+- 修改令牌时需要当前登录令牌，新令牌最少 6 个字符。新令牌持久化后，其他浏览器会话全部退出，当前浏览器自动续期。
+- `GOMIRROR_TOKEN` / `-token` 仅在首次创建 `data/auth.json` 时作为初始令牌；后续以持久化的认证摘要为准。
+
+## 投屏视频头 EOF 排查
+
+scrcpy-server 5.x 使用反向/转发隧道时，Android 端必须启用 `tunnel_forward=true`，让服务端监听 `localabstract:scrcpy_<会话ID>`，主机再通过 `adb forward` 分别连接视频和控制 socket。缺少该参数会导致 Android 端尝试主动连接不存在的 socket，主机读视频编码头时得到 EOF。gomirror 0.1.5 已补上该参数，并等待 `/proc/net/unix` 出现对应 socket 后再建立 TCP 连接。
+
+若仍启动失败，打开网页右上角“运行日志”，复制 `stream` 分类的错误；其中会包含设备序列号、动态 TCP 端口、socket 名称和 scrcpy-server 日志。也可查看：
+
+```bash
+adb devices -l
+adb forward --list
+adb -s 手机序列号 shell cat /proc/net/unix
+```
 
 ## ADB 转发错误修复说明
 
@@ -225,9 +255,9 @@ adb devices -l
 
 默认投屏参数：
 
-- 最大边长：1280
-- 最大帧率：30 FPS
-- H.264 码率：4 Mbps
+- 最大边长：1600
+- 最大帧率：60 FPS
+- H.264 码率：8 Mbps（默认）
 - 音频：关闭
 
 可通过启动参数修改：

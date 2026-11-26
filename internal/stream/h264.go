@@ -21,8 +21,8 @@ type Sink interface {
 // a time to the sink. Memory usage is bounded by the largest single video AU.
 func PumpScrcpy(ctx context.Context, r io.Reader, sink Sink) error {
 	var codec [4]byte
-	if _, err := io.ReadFull(r, codec[:]); err != nil {
-		return fmt.Errorf("读取 scrcpy 视频编码头失败：%w", err)
+	if n, err := io.ReadFull(r, codec[:]); err != nil {
+		return fmt.Errorf("读取 scrcpy 视频编码头失败：只收到 %d/4 字节；Android scrcpy-server 可能已退出、ADB forward 方向不匹配，或手机 socket 尚未就绪：%w", n, err)
 	}
 	if string(codec[:]) != "h264" {
 		return fmt.Errorf("手机返回不支持的视频编码：%q（当前只启用 H.264）", string(codec[:]))

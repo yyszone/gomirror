@@ -28,3 +28,26 @@ func TestSCIDIs31Bit(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildServerArgsUsesForwardTunnel(t *testing.T) {
+	args := buildServerArgs(Config{Serial: "192.168.31.182:5555"}, "1234abcd")
+	found := false
+	for _, arg := range args {
+		if arg == "tunnel_forward=true" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("scrcpy-server must listen on its abstract socket when used with adb forward")
+	}
+}
+
+func TestContainsAbstractSocket(t *testing.T) {
+	proc := "Num RefCount Protocol Flags Type St Inode Path\n0000000000000000: 00000002 00000000 00010000 0001 01 12345 @scrcpy_1234abcd\n"
+	if !containsAbstractSocket(proc, "scrcpy_1234abcd") {
+		t.Fatal("abstract socket should be detected")
+	}
+	if containsAbstractSocket(proc, "scrcpy_deadbeef") {
+		t.Fatal("unrelated socket must not match")
+	}
+}

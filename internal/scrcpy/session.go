@@ -34,13 +34,15 @@ type Session struct {
 	Video   net.Conn
 	Control net.Conn
 
-	adbPath string
-	serial  string
-	port    int
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
-	wait    chan error
-	once    sync.Once
+	adbPath    string
+	serial     string
+	port       int
+	socketName string
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	wait       chan error
+	serverLog  *limitedLogWriter
+	once       sync.Once
 }
 
 func Start(parent context.Context, cfg Config) (*Session, error) {
@@ -81,44 +83,138 @@ func Start(parent context.Context, cfg Config) (*Session, error) {
 	}
 
 	sessionCtx, sessionCancel := context.WithCancel(parent)
-	args := []string{"-s", cfg.Serial, "shell", "CLASSPATH=" + remoteServerPath,
-		"app_process", "/", "com.genymobile.scrcpy.Server", Version,
-		"scid=" + scid, "log_level=info", "video=true", "audio=false", "control=true",
-		"video_codec=h264", "video_bit_rate=" + strconv.Itoa(defaultInt(cfg.BitRate, 4_000_000)),
-		"max_size=" + strconv.Itoa(defaultInt(cfg.MaxSize, 1280)),
-		"max_fps=" + strconv.Itoa(defaultInt(cfg.MaxFPS, 30)),
-		"send_device_meta=false", "send_frame_meta=true", "send_dummy_byte=false", "send_stream_meta=true",
-	}
+	args := buildServerArgs(cfg, scid)
 	cmd := exec.CommandContext(sessionCtx, cfg.ADBPath, args...)
-	logOut := &limitedLogWriter{limit: 12 << 10}
+	logOut := &limitedLogWriter{limit: 32 << 10}
 	cmd.Stdout, cmd.Stderr = logOut, logOut
+	s := &Session{adbPath: cfg.ADBPath, serial: cfg.Serial, port: port, socketName: socketName, cmd: cmd, cancel: sessionCancel, wait: make(chan error, 1), serverLog: logOut}
 	if err := cmd.Start(); err != nil {
 		sessionCancel()
 		removeForward(cfg.ADBPath, cfg.Serial, port)
 		return nil, fmt.Errorf("启动手机 scrcpy-server 失败：%w", err)
 	}
-
-	s := &Session{adbPath: cfg.ADBPath, serial: cfg.Serial, port: port, cmd: cmd, cancel: sessionCancel, wait: make(chan error, 1)}
 	go func() {
 		err := cmd.Wait()
 		s.wait <- err
 		close(s.wait)
 	}()
 
+	// tunnel_forward=true makes the Android server listen on its abstract
+	// local socket; adb forward then connects host TCP clients to it. Without
+	// this option the server tries to connect to a socket that nobody listens
+	// on, exits immediately, and the browser sees EOF before the H.264 header.
+	if err := waitForRemoteSocket(sessionCtx, cfg.ADBPath, cfg.Serial, socketName, s.wait); err != nil {
+		detail := s.Diagnostics()
+		s.Close()
+		return nil, fmt.Errorf("等待 scrcpy Android socket 就绪失败：%w%s", err, detail)
+	}
+
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	video, err := dialForward(sessionCtx, address, s.wait)
 	if err != nil {
+		detail := s.Diagnostics()
 		s.Close()
-		return nil, fmt.Errorf("连接 ADB 视频通道失败：%w%s", err, logOut.String())
+		return nil, fmt.Errorf("连接 ADB 视频通道失败：%w%s", err, detail)
 	}
 	s.Video = video
 	control, err := dialForward(sessionCtx, address, s.wait)
 	if err != nil {
+		detail := s.Diagnostics()
 		s.Close()
-		return nil, fmt.Errorf("连接 ADB 控制通道失败：%w%s", err, logOut.String())
+		return nil, fmt.Errorf("连接 ADB 控制通道失败：%w%s", err, detail)
 	}
 	s.Control = control
 	return s, nil
+}
+
+func buildServerArgs(cfg Config, scid string) []string {
+	return []string{"-s", cfg.Serial, "shell", "CLASSPATH=" + remoteServerPath,
+		"app_process", "/", "com.genymobile.scrcpy.Server", Version,
+		"scid=" + scid, "log_level=debug", "video=true", "audio=false", "control=true",
+		"video_codec=h264", "video_bit_rate=" + strconv.Itoa(defaultInt(cfg.BitRate, 4_000_000)),
+		"max_size=" + strconv.Itoa(defaultInt(cfg.MaxSize, 1280)),
+		"max_fps=" + strconv.Itoa(defaultInt(cfg.MaxFPS, 30)),
+		"tunnel_forward=true", "send_device_meta=false", "send_frame_meta=true", "send_dummy_byte=false", "send_stream_meta=true",
+	}
+}
+
+func waitForRemoteSocket(ctx context.Context, adbPath, serial, socketName string, processDone <-chan error) error {
+	deadline := time.NewTimer(12 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(160 * time.Millisecond)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		checkCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		out, err := runADB(checkCtx, adbPath, serial, "shell", "cat", "/proc/net/unix")
+		cancel()
+		if err == nil && containsAbstractSocket(string(out), socketName) {
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		select {
+		case processErr, ok := <-processDone:
+			if !ok {
+				return errors.New("scrcpy-server 进程已提前退出")
+			}
+			if processErr != nil {
+				return fmt.Errorf("scrcpy-server 进程提前退出：%w", processErr)
+			}
+			return errors.New("scrcpy-server 进程提前正常结束，但未创建监听 socket")
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			if lastErr != nil {
+				return fmt.Errorf("12 秒内未发现 @%s（最后一次检测错误：%v）", socketName, lastErr)
+			}
+			return fmt.Errorf("12 秒内未在 /proc/net/unix 发现 @%s", socketName)
+		case <-ticker.C:
+		}
+	}
+}
+
+func containsAbstractSocket(procNetUnix, name string) bool {
+	for _, line := range strings.Split(procNetUnix, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 7 && (fields[len(fields)-1] == "@"+name || fields[len(fields)-1] == name) {
+			return true
+		}
+		if strings.Contains(line, "@"+name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Session) Diagnostics() string {
+	if s == nil {
+		return ""
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("设备=%s，ADB 本地端口=tcp:%d，Android socket=@%s", s.serial, s.port, s.socketName))
+	if s.serverLog != nil {
+		if raw := s.serverLog.RawString(); raw != "" {
+			parts = append(parts, "scrcpy-server 日志："+raw)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	cmd := exec.CommandContext(ctx, s.adbPath, "forward", "--list")
+	out, err := cmd.CombinedOutput()
+	cancel()
+	if err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			f := strings.Fields(line)
+			if len(f) == 3 && f[0] == s.serial && f[1] == "tcp:"+strconv.Itoa(s.port) {
+				parts = append(parts, "ADB forward："+line)
+			}
+		}
+	}
+	return "；" + strings.Join(parts, "；")
 }
 
 func (s *Session) Close() {
@@ -156,6 +252,15 @@ func dialForward(ctx context.Context, address string, processDone <-chan error) 
 	for {
 		conn, err := net.DialTimeout("tcp", address, 700*time.Millisecond)
 		if err == nil {
+			// Disable Nagle on both scrcpy channels. Control packets are tiny
+			// and must not wait for a delayed-ACK cycle behind video traffic.
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetNoDelay(true)
+				_ = tcp.SetKeepAlive(true)
+				_ = tcp.SetKeepAlivePeriod(30 * time.Second)
+				_ = tcp.SetReadBuffer(1 << 20)
+				_ = tcp.SetWriteBuffer(256 << 10)
+			}
 			return conn, nil
 		}
 		last = err
@@ -298,13 +403,17 @@ func (w *limitedLogWriter) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
-func (w *limitedLogWriter) String() string {
+func (w *limitedLogWriter) RawString() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.b) == 0 {
-		return ""
+	return strings.TrimSpace(string(w.b))
+}
+
+func (w *limitedLogWriter) String() string {
+	if raw := w.RawString(); raw != "" {
+		return "；手机端日志：" + raw
 	}
-	return "；手机端日志：" + strings.TrimSpace(string(w.b))
+	return ""
 }
 
 // ReadDeviceMessages forwards clipboard events/acks from scrcpy's control
