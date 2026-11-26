@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0a0d14">
+  <title>gomirror · Android Web Control</title>
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+  <div id="login" class="login-screen hidden">
+    <div class="login-card">
+      <div class="brand-mark">G</div>
+      <div class="eyebrow">ANDROID DEVICE CONTROL</div>
+      <h1>gomirror</h1>
+      <p class="muted">输入服务启动时终端显示的访问令牌</p>
+      <form id="login-form">
+        <label for="token">访问令牌</label>
+        <input id="token" type="password" autocomplete="current-password" placeholder="粘贴登录令牌" required>
+        <button class="primary full" type="submit">登录控制台 <span>↗</span></button>
+        <div id="login-error" class="error-text"></div>
+      </form>
+      <div class="login-foot">令牌仅用于保护设备控制接口，不会上传到任何第三方。</div>
+    </div>
+  </div>
+
+  <div id="app" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark small">G</div><div><b>gomirror</b><small>DEVICE STUDIO</small></div></div>
+      <div class="side-label">工作区</div>
+      <button class="nav-item active" data-page="devices"><span class="nav-icon">▦</span>设备总览<span class="nav-count" id="side-count">0</span></button>
+      <div class="side-label spaced">连接</div>
+      <div class="sidebar-note"><span class="pulse-dot"></span><span>ADB 自动发现</span><small id="adb-state">检测中</small></div>
+      <div class="sidebar-bottom">
+        <div class="server-state"><span class="status-dot green"></span><div><b>服务运行中</b><small id="server-address">本地 Web 控制端</small></div></div>
+        <div class="version-line"><span id="version">v0.1.4</span><span>·</span><span id="build-date">Go backend</span></div>
+        <button id="logout" class="quiet-button">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="crumb"><span>gomirror</span><i>/</i><b id="breadcrumb">设备总览</b></div>
+        <div class="top-actions"><div class="connection-indicator"><span class="status-dot green"></span><span>服务已连接</span></div><button id="refresh" class="icon-button" title="刷新设备">⟳</button></div>
+      </header>
+
+      <section id="devices-page" class="page active-page">
+        <div class="page-heading">
+          <div><div class="eyebrow">DEVICE MANAGEMENT</div><h1>设备总览</h1><p class="muted">自动发现已授权的 Android 设备，选择设备即可进入低延迟投屏控制。</p></div>
+          <div class="heading-badge"><span class="status-dot green"></span><span id="online-label">0 台在线</span></div>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-card"><div class="stat-icon blue">▦</div><div><small>发现设备</small><strong id="stat-total">0</strong></div></div>
+          <div class="stat-card"><div class="stat-icon green">●</div><div><small>在线设备</small><strong id="stat-online">0</strong></div></div>
+          <div class="stat-card"><div class="stat-icon amber">⌁</div><div><small>无线设备</small><strong id="stat-wireless">0</strong></div></div>
+          <div class="stat-card"><div class="stat-icon violet">⌘</div><div><small>投屏方案</small><strong>H.264</strong></div></div>
+        </div>
+        <div class="section-head"><div><h2>已连接设备</h2><p class="muted">页面每 4 秒自动同步 ADB 状态</p></div><button id="rescan" class="secondary-button">⟳ 重新扫描</button></div>
+        <div id="device-grid" class="device-grid"></div>
+        <div id="empty-state" class="empty-state hidden"><div class="empty-icon">▣</div><h3>尚未发现 Android 设备</h3><p>请先通过 USB 连接手机并开启 USB 调试，或使用下方无线连接入口。</p></div>
+        <div class="connect-panel">
+          <div class="connect-copy"><div class="connect-icon">⌁</div><div><b>连接手机 / 无线 ADB</b><p class="muted">没有设备时，可在这里手动连接；USB 连接和无线连接都支持。</p></div></div>
+          <div class="adb-help" id="adb-help"><b>连接前检查</b><span>1. 服务器电脑已安装 Android Platform Tools（adb）。</span><span>2. 手机开启开发者选项和 USB 调试，并解锁屏幕确认 RSA 授权。</span><span>3. Android 11+ 可在“无线调试”页面使用配对码配对，再使用页面显示的 IP 地址和端口连接。</span><span>4. Android 10 及更早版本：先 USB 连接，在电脑执行 <code>adb tcpip 5555</code>，再连接 手机IP:5555。</span></div>
+          <div class="connect-actions"><button id="adb-start" class="secondary-button" type="button">启动 ADB 服务</button><button id="adb-refresh" class="secondary-button" type="button">检测 ADB</button><span id="adb-detail" class="hint">正在检测 ADB…</span></div>
+          <form id="pair-form" class="connect-form pair-form"><input id="pair-address" placeholder="配对地址，例如 192.168.31.182:37123" autocomplete="off"><input id="pair-code" inputmode="numeric" placeholder="6 位配对码"><button class="secondary-button" type="submit">配对</button></form>
+          <div class="hint">配对使用“配对端口”；配对成功后，请将无线调试主页面的“IP 地址和端口”填入下面进行连接。</div>
+          <form id="connect-form" class="connect-form"><input id="connect-address" placeholder="连接地址，例如 192.168.31.182:38881 或 192.168.31.182:5555" autocomplete="off"><button class="primary" type="submit">连接手机</button></form>
+          <div id="connect-message" class="hint"></div>
+        </div>
+        <div class="tip-row"><span>ⓘ</span><span>如果设备显示“未授权”，请解锁手机并确认“允许 USB 调试”；如果显示“offline”，请重新插拔 USB 或在无线调试页面重新连接。小米设备触控失败时，额外开启“USB 调试（安全设置）”。</span></div>
+      </section>
+
+      <section id="control-page" class="page">
+        <div class="control-heading">
+          <div><button id="back-devices" class="back-link">← 所有设备</button><h1 id="device-title">设备控制</h1><div class="device-meta" id="device-meta"></div></div>
+          <div class="control-head-actions"><span class="stream-state" id="stream-state"><i class="status-dot amber"></i>正在连接</span><button id="stop-stream" class="secondary-button">断开投屏</button></div>
+        </div>
+        <div class="control-layout">
+          <div class="screen-column">
+            <div class="screen-toolbar">
+              <div class="toolbar-group"><button data-action="back" class="tool-btn" title="返回">←</button><button data-action="home" class="tool-btn" title="主页">⌂</button><button data-action="recent" class="tool-btn" title="最近任务">▢</button><button data-panel="notification" class="tool-btn" title="通知栏">☷</button><button data-panel="settings" class="tool-btn" title="快捷设置">⚙</button></div>
+              <div class="toolbar-group"><button data-action="volume_down" class="tool-btn" title="音量减">−</button><button data-action="volume_up" class="tool-btn" title="音量加">＋</button><button data-action="power" class="tool-btn" title="电源">⏻</button></div>
+              <div class="toolbar-group"><button id="screen-rotate" class="tool-btn" title="旋转屏幕">↻</button><button id="screen-fullscreen" class="tool-btn" title="全屏">⛶</button><button id="screen-shot" class="tool-btn" title="截图">▧</button></div>
+            </div>
+            <div class="screen-wrap" id="screen-wrap"><div class="screen-placeholder" id="screen-placeholder"><div class="loader"></div><b>正在启动 scrcpy 视频服务</b><small>首次会自动下载并校验官方 scrcpy-server</small></div><canvas id="screen-canvas" tabindex="0"></canvas><div class="screen-hud"><span id="screen-resolution">等待画面</span><span id="screen-fps">-- FPS</span></div></div>
+            <div class="screen-footer"><span><i class="status-dot green"></i> H.264 · WebCodecs 硬件/软件解码</span><span>点击画面后可使用键盘操作</span></div>
+            <div class="text-input-row"><input id="device-text" placeholder="输入文本并发送到手机（支持中英文，取决于设备输入法）"><button id="send-text" class="primary">发送文本</button><button id="clipboard-get" class="secondary-button">读手机剪贴板</button><button id="clipboard-set" class="secondary-button">粘贴电脑剪贴板</button></div>
+          </div>
+          <div class="tools-column">
+            <div class="tool-tabs"><button class="tool-tab active" data-tab="files">文件</button><button class="tool-tab" data-tab="apps">应用</button><button class="tool-tab" data-tab="shell">终端</button></div>
+            <div class="tool-panel active" id="panel-files">
+              <div class="panel-title"><div><b>文件管理</b><small id="file-path">/sdcard</small></div><button id="file-refresh" class="mini-button">⟳</button></div>
+              <div class="file-actions"><button id="file-up" class="mini-button">↑ 上级</button><label class="mini-button upload-button">↑ 上传<input id="file-upload" type="file" hidden></label></div>
+              <div id="file-list" class="file-list"><div class="panel-empty">连接设备后读取文件</div></div>
+            </div>
+            <div class="tool-panel" id="panel-apps">
+              <div class="panel-title"><div><b>已安装应用</b><small>第三方应用列表</small></div><div><label class="mini-button upload-button">安装 APK<input id="apk-install" type="file" accept=".apk,application/vnd.android.package-archive" hidden></label><button id="apps-refresh" class="mini-button">⟳</button></div></div>
+              <div id="app-list" class="app-list"><div class="panel-empty">点击刷新加载应用列表</div></div>
+            </div>
+            <div class="tool-panel" id="panel-shell">
+              <div class="panel-title"><div><b>ADB Shell</b><small>以 Android shell 用户执行</small></div></div>
+              <div id="shell-output" class="shell-output">gomirror Remote Shell
+输入命令开始操作设备。</div>
+              <form id="shell-form" class="shell-form"><span>$</span><input id="shell-command" placeholder="pm list packages" autocomplete="off"><button type="submit">执行</button></form>
+            </div>
+            <div class="quick-actions"><div class="panel-title"><b>快捷操作</b></div><div class="quick-grid"><button data-action="wake">唤醒屏幕</button><button data-action="sleep">关闭屏幕</button><button id="show-touches">显示触点</button><button id="stay-awake">保持亮屏</button></div></div>
+          </div>
+        </div>
+      </section>
+      <footer class="main-footer"><span>gomirror · Lightweight Android Web Control</span><span id="footer-version">v0.1.4</span></footer>
+    </main>
+  </div>
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

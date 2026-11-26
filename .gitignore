@@ -1,0 +1,5 @@
+/build/
+/dist/
+/data/
+*.log
+scrcpy-server-v5.0.1
