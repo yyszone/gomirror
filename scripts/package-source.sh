@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-$(cat "$ROOT/SOURCE_VERSION" 2>/dev/null || echo 0.1.5)}"
+VERSION="${1:-$(cat "$ROOT/SOURCE_VERSION" 2>/dev/null || echo 0.1.8)}"
 DIST="$ROOT/dist"
 OUT="$DIST/gomirror-v$VERSION-source.zip"
 mkdir -p "$DIST"
@@ -14,7 +14,7 @@ cd "$ROOT"
 zip -qr "$OUT" \
   .gitignore Makefile README.md LICENSE THIRD_PARTY_NOTICES.md \
   go.mod go.sum SOURCE_VERSION config.example.env \
-  cmd internal scripts \
+  cmd internal scripts assets packaging \
   -x '*/.DS_Store' '*/.git/*' '*/data/*' '*/dist/*' '*/build/*' '*/node_modules/*' \
      '*/gomirror.log*' '*/scrcpy-server*' '*.exe' '*.dll' '*.so' '*.dylib'
 

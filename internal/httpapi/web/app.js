@@ -2,8 +2,11 @@
   'use strict';
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
-  const state = { devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', fpsFrames: 0, fpsAt: 0, fpsTimer: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null };
+  const state = { devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, fpsAt: 0, fpsTimer: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false };
   const canvas = $('#screen-canvas');
+  const video = $('#screen-video');
+  const surfaces = [canvas, video];
+  video.addEventListener('click', () => { if (state.msePlayer) video.play().catch(() => {}); });
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
   function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -185,16 +188,17 @@
   function closeDevice() { stopStream(true); state.serial=''; setPage('devices'); loadDevices(); }
 
   function connectStream(serial) {
-    if (!('VideoDecoder' in window) || !('EncodedVideoChunk' in window)) {
-      $('#screen-placeholder b').textContent='当前浏览器不支持 WebCodecs';
-      $('#screen-placeholder small').textContent='请使用新版 Chrome / Edge，并通过 HTTPS 或 localhost 访问。';
+    const hasWebCodecs = !!(window.isSecureContext && 'VideoDecoder' in window && 'EncodedVideoChunk' in window);
+    const MediaSourceAPI = window.MediaSource || window.WebKitMediaSource || window.ManagedMediaSource;
+    const hasMSE = !!(MediaSourceAPI && typeof MediaSourceAPI.isTypeSupported === 'function');
+    state.decodeMode = hasWebCodecs ? 'webcodecs' : 'mse';
+    if (!hasWebCodecs && (!hasMSE || !window.GomirrorMSEPlayer)) {
+      $('#screen-placeholder b').textContent='当前浏览器没有可用的视频解码能力';
+      $('#screen-placeholder small').textContent=`此浏览器既没有安全上下文 WebCodecs，也没有 MSE 原生 H.264 播放能力。请使用新版 Chrome、Edge、Firefox 或 Safari；公网访问优先配置 HTTPS。当前地址：${location.protocol}//${location.host}`;
       return;
     }
-    if (!window.isSecureContext) {
-      $('#screen-placeholder b').textContent='浏览器安全上下文不可用';
-      $('#screen-placeholder small').textContent='WebCodecs 需要 HTTPS；通过 HTTPS 反向代理访问，或在本机使用 localhost。';
-      return;
-    }
+    $('#screen-placeholder b').textContent = hasWebCodecs ? '正在启动低延迟解码' : '正在启动兼容播放模式';
+    $('#screen-placeholder small').textContent = hasWebCodecs ? 'WebCodecs 硬件/软件解码' : '浏览器原生 H.264 解码（兼容 HTTP / IPv6 访问）';
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws/stream?serial=${encodeURIComponent(serial)}`);
     ws.binaryType='arraybuffer'; state.ws=ws;
@@ -205,7 +209,13 @@
     state.fpsFrames=0; state.fpsAt=performance.now(); clearInterval(state.fpsTimer); state.fpsTimer=setInterval(()=>{const now=performance.now();const secs=(now-state.fpsAt)/1000;const fps=secs>0?Math.round(state.fpsFrames/secs):0;$('#screen-fps').textContent=`${fps} FPS`;state.fpsFrames=0;state.fpsAt=now;},1000);
   }
 
-  function closeDecoder() { try { state.decoder?.close(); } catch {} state.decoder=null; state.decoderCodec=''; state.waitingKey=false; }
+  function closeDecoder() {
+    try { state.decoder?.close(); } catch {}
+    state.decoder=null; state.decoderCodec=''; state.waitingKey=false;
+    if(state.msePlayer){try{state.msePlayer.destroy();}catch{}state.msePlayer=null;}
+    if(state.pendingFrame){state.pendingFrame.close();state.pendingFrame=null;}
+    video.style.display='none';
+  }
   function parseNALUnits(data) {
     const starts=[];
     for(let i=0;i<data.length-3;) {
@@ -228,53 +238,124 @@
     const codec='avc1.'+[sps[1],sps[2],sps[3]].map(v=>v.toString(16).padStart(2,'0')).join('');
     return {description:out,codec};
   }
+  // Convert Annex-B NAL units to AVCC in two linear passes without building
+  // per-NAL arrays/objects. This keeps garbage collection pressure low at 60 FPS.
   function toAVCC(data) {
-    const nals=parseNALUnits(data); if(!nals.length)return data;
-    let total=0;for(const n of nals)total+=4+n.length;
-    const out=new Uint8Array(total);let p=0;
-    for(const n of nals){const l=n.length;out[p++]=(l>>>24)&255;out[p++]=(l>>>16)&255;out[p++]=(l>>>8)&255;out[p++]=l&255;out.set(n,p);p+=l.length;}
+    const findStart=(from)=>{
+      for(let i=from;i+3<data.length;i++){
+        if(data[i]===0&&data[i+1]===0&&data[i+2]===1)return [i,3];
+        if(i+4<=data.length&&data[i]===0&&data[i+1]===0&&data[i+2]===0&&data[i+3]===1)return [i,4];
+      }
+      return null;
+    };
+    let current=findStart(0);if(!current)return data;
+    let total=0;
+    while(current){
+      const begin=current[0]+current[1],next=findStart(begin);
+      let end=next?next[0]:data.length;
+      while(end>begin&&data[end-1]===0)end--;
+      if(end>begin)total+=4+end-begin;
+      current=next;
+    }
+    const out=new Uint8Array(total);let p=0;current=findStart(0);
+    while(current){
+      const begin=current[0]+current[1],next=findStart(begin);
+      let end=next?next[0]:data.length;
+      while(end>begin&&data[end-1]===0)end--;
+      const length=end-begin;
+      if(length>0){
+        out[p++]=(length>>>24)&255;out[p++]=(length>>>16)&255;out[p++]=(length>>>8)&255;out[p++]=length&255;
+        out.set(data.subarray(begin,end),p);p+=length;
+      }
+      current=next;
+    }
     return out;
+  }
+  function scheduleFrame(frame) {
+    if(state.pendingFrame)state.pendingFrame.close();
+    state.pendingFrame=frame;
+    if(state.renderScheduled)return;
+    state.renderScheduled=true;
+    requestAnimationFrame(()=>{
+      state.renderScheduled=false;
+      const latest=state.pendingFrame;state.pendingFrame=null;
+      if(!latest)return;
+      try {
+        if(canvas.width!==latest.displayWidth||canvas.height!==latest.displayHeight){canvas.width=latest.displayWidth;canvas.height=latest.displayHeight;$('#screen-resolution').textContent=`${latest.displayWidth} × ${latest.displayHeight}`;}
+        ctx.drawImage(latest,0,0,canvas.width,canvas.height);state.fpsFrames++;
+        $('#screen-placeholder').classList.add('hidden');canvas.style.display='block';$('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中';
+      } finally { latest.close(); }
+    });
   }
   async function configureDecoder(cfg) {
     closeDecoder();
-    const support=await VideoDecoder.isConfigSupported({codec:cfg.codec,description:cfg.description, optimizeForLatency:true, hardwareAcceleration:'prefer-hardware'});
-    if(!support.supported)throw new Error(`浏览器解码器不支持 ${cfg.codec}`);
-    const decoder=new VideoDecoder({
-      output(frame){
-        try {
-          if(canvas.width!==frame.displayWidth||canvas.height!==frame.displayHeight){canvas.width=frame.displayWidth;canvas.height=frame.displayHeight;$('#screen-resolution').textContent=`${frame.displayWidth} × ${frame.displayHeight}`;}
-          ctx.drawImage(frame,0,0,canvas.width,canvas.height);state.fpsFrames++;
-          $('#screen-placeholder').classList.add('hidden');canvas.style.display='block';$('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中';
-        } finally { frame.close(); }
-      },
-      error(err){toast(`视频解码错误：${err.message}`,'error');}
+    if(state.decodeMode==='webcodecs' && window.isSecureContext && 'VideoDecoder' in window && 'EncodedVideoChunk' in window){
+      try {
+        const support=await VideoDecoder.isConfigSupported({codec:cfg.codec,description:cfg.description, optimizeForLatency:true, hardwareAcceleration:'prefer-hardware'});
+        if(!support.supported)throw new Error(`WebCodecs 不支持 ${cfg.codec}`);
+        const decoder=new VideoDecoder({
+          output(frame){ scheduleFrame(frame); },
+          error(err){toast(`WebCodecs 解码错误：${err.message}`,'error');}
+        });
+        decoder.configure(support.config);state.decoder=decoder;state.decoderCodec=cfg.codec;state.waitingKey=true;
+        $('#screen-placeholder small').textContent='WebCodecs 低延迟解码';
+        return;
+      } catch(error) {
+        state.decodeMode='mse';
+        toast(`WebCodecs 不可用，自动切换兼容模式：${error.message}`);
+      }
+    }
+    if(!window.GomirrorMSEPlayer || !window.GomirrorMSEPlayer.H264MSEPlayer.isSupported(cfg.codec)){
+      throw new Error(`当前浏览器不支持 ${cfg.codec} 的 MSE 原生解码。请升级浏览器，或改用 Chrome / Edge / Firefox / Safari。`);
+    }
+    const player=new window.GomirrorMSEPlayer.H264MSEPlayer(video,{
+      fps:60,
+      maxQueue:12,
+      onFrame(){state.fpsFrames++;},
+      onStatus(message){$('#screen-placeholder small').textContent=message;},
+      onError(error){
+        state.streamError=error.message;
+        $('#screen-placeholder').classList.remove('hidden');
+        $('#screen-placeholder b').textContent='原生 H.264 播放失败';
+        $('#screen-placeholder small').textContent=error.message;
+        toast(error.message,'error');
+      }
     });
-    decoder.configure(support.config);state.decoder=decoder;state.decoderCodec=cfg.codec;state.waitingKey=true;
+    player.configure(cfg,state.screenWidth,state.screenHeight);
+    state.msePlayer=player;state.decoderCodec=cfg.codec;state.waitingKey=true;
+    canvas.style.display='none';video.style.display='block';
+    $('#screen-placeholder small').textContent='MSE 原生 H.264 解码（适合 HTTP / IPv6 访问）';
+    video.onplaying=()=>{
+      $('#screen-placeholder').classList.add('hidden');
+      $('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中 · 兼容模式';
+    };
+    video.play().catch(()=>{});
   }
   async function processVideoPacket(packet) {
     if(packet.length<13)return;
     const flags=packet[0], config=(flags&1)!==0, key=(flags&2)!==0, session=(flags&4)!==0;
     const dv=new DataView(packet.buffer,packet.byteOffset,packet.byteLength);
-    const timestamp=Number(dv.getBigUint64(1,false));const size=dv.getUint32(9,false);
+    const timestamp=dv.getUint32(1,false)*4294967296+dv.getUint32(5,false);const size=dv.getUint32(9,false);
     if(size===0||size>packet.length-13)return;
     const payload=packet.subarray(13,13+size);
     if(session){const sd=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);state.screenWidth=sd.getUint32(0,false);state.screenHeight=sd.getUint32(4,false);$('#screen-resolution').textContent=`${state.screenWidth} × ${state.screenHeight}`;return;}
     if(config){
       try { const cfg=buildAvcC(payload);if(!cfg){toast('无法解析 H.264 SPS/PPS 配置包','error');return;}await configureDecoder(cfg); }
-      catch(e){toast(e.message,'error');}
+      catch(e){state.streamError=e.message;$('#screen-placeholder').classList.remove('hidden');$('#screen-placeholder b').textContent='浏览器无法播放此视频';$('#screen-placeholder small').textContent=e.message;toast(e.message,'error');}
       return;
     }
+    if(state.msePlayer){state.msePlayer.feed(payload,timestamp,key);return;}
     if(!state.decoder||state.decoder.state!=='configured')return;
     if(state.waitingKey&&!key)return;
     if(key)state.waitingKey=false;
     // Keep the decoder queue short. H.264 delta frames depend on earlier
     // reference frames, so when overloaded we resume at the next keyframe
     // rather than feeding the decoder a broken reference chain.
-    if(state.decoder.decodeQueueSize>6){state.waitingKey=true;return;}
+    if(state.decoder.decodeQueueSize>3){state.waitingKey=true;return;}
     try { state.decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Number.isFinite(timestamp)?timestamp:0,data:toAVCC(payload)})); }
     catch(e){ if(key)state.waitingKey=false; else state.waitingKey=true; }
   }
-  function stopStream(clearSerial=true) { clearInterval(state.heartbeat); if(state.ws){const w=state.ws;state.ws=null;try{w.close(1000,'user closed');}catch{}}closeDecoder();clearInterval(state.fpsTimer);$('#screen-placeholder').classList.remove('hidden');canvas.style.display='none';if(clearSerial)state.serial=''; }
+  function stopStream(clearSerial=true) { clearInterval(state.heartbeat); if(state.ws){const w=state.ws;state.ws=null;try{w.close(1000,'user closed');}catch{}}closeDecoder();clearInterval(state.fpsTimer);$('#screen-placeholder').classList.remove('hidden');canvas.style.display='none';video.style.display='none';video.onplaying=null;if(clearSerial)state.serial=''; }
 
   function sendControl(command) { if(!state.ws || state.ws.readyState!==WebSocket.OPEN){toast('控制通道尚未连接','error');return false;} state.ws.send(JSON.stringify(command));return true; }
   async function control(action, extra={}) {
@@ -299,41 +380,52 @@
   $('#show-touches').addEventListener('click',e=>{const enabled=e.currentTarget.dataset.enabled!=='1';e.currentTarget.dataset.enabled=enabled?'1':'0';e.currentTarget.textContent=enabled?'隐藏触点':'显示触点';control('show_touches',{enabled});});
   $('#stay-awake').addEventListener('click',e=>{const enabled=e.currentTarget.dataset.enabled!=='1';e.currentTarget.dataset.enabled=enabled?'1':'0';e.currentTarget.textContent=enabled?'取消保持亮屏':'保持亮屏';control('stay_awake',{enabled});});
 
-  function canvasPoint(e){const r=canvas.getBoundingClientRect();const w=state.screenWidth||canvas.width;const h=state.screenHeight||canvas.height;return {x:Math.max(0,Math.min(w-1,Math.round((e.clientX-r.left)/r.width*w))),y:Math.max(0,Math.min(h-1,Math.round((e.clientY-r.top)/r.height*h))),width:w,height:h};}
-  canvas.addEventListener('pointerdown',e=>{
-    if(!canvas.width||!canvas.height||!state.ws||state.ws.readyState!==WebSocket.OPEN)return;
-    canvas.focus();
-    try{canvas.setPointerCapture(e.pointerId);}catch{}
-    if(e.button===2){sendControl({type:'button',action:'back'});e.preventDefault();return;}
-    if(e.button===1){sendControl({type:'button',action:'home'});e.preventDefault();return;}
-    const p=canvasPoint(e);
-    if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:e.pointerId};
-    e.preventDefault();
-  });
-  canvas.addEventListener('pointermove',e=>{
-    if(!state.pointer||state.pointer.id!==e.pointerId)return;
-    // Browsers may coalesce high-rate pen/touch events. Forward the newest
-    // sample so swipes remain smooth without flooding the WebSocket.
-    const samples=e.getCoalescedEvents?e.getCoalescedEvents():[e];
-    const sample=samples[samples.length-1]||e;
-    const p=canvasPoint(sample);
-    if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)<1)return;
-    if(sendControl({type:'touch',action:'move',...p}))state.pointer={...p,id:e.pointerId};
-    e.preventDefault();
+  function canvasPoint(e){const surface=e.currentTarget||canvas;const r=surface.getBoundingClientRect();const w=state.screenWidth||canvas.width||video.videoWidth||1;const h=state.screenHeight||canvas.height||video.videoHeight||1;return {x:Math.max(0,Math.min(w-1,Math.round((e.clientX-r.left)/Math.max(1,r.width)*w))),y:Math.max(0,Math.min(h-1,Math.round((e.clientY-r.top)/Math.max(1,r.height)*h))),width:w,height:h};}
+  surfaces.forEach(surface=>{
+    surface.addEventListener('pointerdown',e=>{
+      if(!(state.screenWidth||canvas.width||video.videoWidth)||!state.ws||state.ws.readyState!==WebSocket.OPEN)return;
+      if(surface===canvas)canvas.focus();
+      try{surface.setPointerCapture(e.pointerId);}catch{}
+      if(e.button===2){sendControl({type:'button',action:'back'});e.preventDefault();return;}
+      if(e.button===1){sendControl({type:'button',action:'home'});e.preventDefault();return;}
+      const p=canvasPoint(e);
+      if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:e.pointerId,surface};
+      e.preventDefault();
+    });
+    surface.addEventListener('pointermove',e=>{
+      if(!state.pointer||state.pointer.id!==e.pointerId)return;
+      const samples=e.getCoalescedEvents?e.getCoalescedEvents():[e];
+      const sample=samples[samples.length-1]||e;
+      const p=canvasPoint(sample);
+      if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)<1)return;
+      if(sendControl({type:'touch',action:'move',...p}))state.pointer={...p,id:e.pointerId,surface};
+      e.preventDefault();
+    });
+    surface.addEventListener('pointerup',e=>finishPointer(e,'up'));
+    surface.addEventListener('pointercancel',e=>finishPointer(e,'cancel'));
+    surface.addEventListener('lostpointercapture',e=>{if(state.pointer&&state.pointer.id===e.pointerId){sendControl({type:'touch',action:'cancel',...state.pointer});state.pointer=null;}});
+    surface.addEventListener('contextmenu',e=>e.preventDefault());
+    surface.addEventListener('wheel',e=>{e.preventDefault();const p=canvasPoint(e);sendControl({type:'scroll',...p,hScroll:e.deltaX/120,vScroll:e.deltaY/120});},{passive:false});
   });
   function finishPointer(e,action='up'){
     if(!state.pointer||state.pointer.id!==e.pointerId)return;
     const p=canvasPoint(e);
     sendControl({type:'touch',action,...p});
+    const surface=state.pointer.surface;
     state.pointer=null;
-    try{if(canvas.hasPointerCapture(e.pointerId))canvas.releasePointerCapture(e.pointerId);}catch{}
+    try{if(surface?.hasPointerCapture(e.pointerId))surface.releasePointerCapture(e.pointerId);}catch{}
     e.preventDefault();
   }
-  canvas.addEventListener('pointerup',e=>finishPointer(e,'up'));
-  canvas.addEventListener('pointercancel',e=>finishPointer(e,'cancel'));
-  canvas.addEventListener('lostpointercapture',e=>{if(state.pointer&&state.pointer.id===e.pointerId){sendControl({type:'touch',action:'cancel',...state.pointer});state.pointer=null;}});
-  canvas.addEventListener('contextmenu',e=>e.preventDefault());
-  canvas.addEventListener('wheel',e=>{e.preventDefault();const p=canvasPoint(e);sendControl({type:'scroll',...p,hScroll:e.deltaX/120,vScroll:e.deltaY/120});},{passive:false});
+  // Older mobile browsers without Pointer Events still receive touch control.
+  if(!('PointerEvent' in window)){
+    let touchId=null;
+    surfaces.forEach(surface=>{
+      surface.addEventListener('touchstart',e=>{if(touchId!==null||!state.ws)return;const t=e.changedTouches[0];if(!t)return;touchId=t.identifier;const p=canvasPoint({clientX:t.clientX,clientY:t.clientY,currentTarget:surface});if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:touchId,surface};e.preventDefault();},{passive:false});
+      surface.addEventListener('touchmove',e=>{if(touchId===null||!state.pointer)return;const t=[...e.changedTouches].find(x=>x.identifier===touchId);if(!t)return;const p=canvasPoint({clientX:t.clientX,clientY:t.clientY,currentTarget:surface});if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)>0){sendControl({type:'touch',action:'move',...p});state.pointer={...p,id:touchId,surface};}e.preventDefault();},{passive:false});
+      const end=e=>{if(touchId===null||!state.pointer)return;const t=[...e.changedTouches].find(x=>x.identifier===touchId);if(!t)return;const p=canvasPoint({clientX:t.clientX,clientY:t.clientY,currentTarget:surface});sendControl({type:'touch',action:'up',...p});state.pointer=null;touchId=null;e.preventDefault();};
+      surface.addEventListener('touchend',end,{passive:false});surface.addEventListener('touchcancel',end,{passive:false});
+    });
+  }
   document.addEventListener('keydown',e=>{if(!state.serial||!$('#control-page').classList.contains('active-page'))return;const active=document.activeElement;if(active&&['INPUT','TEXTAREA','BUTTON'].includes(active.tagName)&&active!==canvas)return;if(e.metaKey && !['c','v','x','a','z'].includes(e.key.toLowerCase()))return;if(e.altKey&&!e.ctrlKey)return;const ignore=['F5','F12'];if(ignore.includes(e.key))return;if(isRemoteKey(e.key)){e.preventDefault();sendControl({type:'key',action:'down',key:e.key,metaState:(e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0)});}});
   document.addEventListener('keyup',e=>{if(!state.serial||!$('#control-page').classList.contains('active-page'))return;const active=document.activeElement;if(active&&['INPUT','TEXTAREA','BUTTON'].includes(active.tagName)&&active!==canvas)return;if(e.metaKey && !['c','v','x','a','z'].includes(e.key.toLowerCase()))return;if(e.altKey&&!e.ctrlKey)return;if(isRemoteKey(e.key)){e.preventDefault();sendControl({type:'key',action:'up',key:e.key,metaState:(e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0)});}});
   function isRemoteKey(k){return ['Enter','Backspace','Escape','Tab',' ','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown','Delete','Shift','Control','Alt'].includes(k)||k.length===1;}

@@ -1,10 +1,10 @@
 # gomirror
 
-基于 Go 的 Android 浏览器投屏与远程控制服务。服务端使用 ADB 管理设备，手机端使用官方 scrcpy-server / Android MediaCodec 编码 H.264，Go 只做视频和控制数据转发，浏览器通过 WebCodecs 解码。
+基于 Go 的 Android 浏览器投屏与远程控制服务。服务端使用 ADB 管理设备，手机端使用官方 scrcpy-server / Android MediaCodec 编码 H.264，Go 只做视频和控制数据转发，浏览器优先通过 WebCodecs 低延迟解码；不支持 WebCodecs 或通过普通 HTTP 访问时，自动切换到内置 MSE/fMP4 播放器，使用浏览器原生 H.264 解码。
 
 ## 设计目标
 
-- **流畅投屏**：H.264 硬件编码（由 Android 设备决定）+ WebCodecs 解码（由浏览器/显卡决定），不在 Go 服务端进行视频解码或转码。
+- **多浏览器播放**：支持 WebCodecs 时使用低延迟解码；不支持 WebCodecs 或处于普通 HTTP 页面时，自动使用 MSE 原生 H.264 播放。服务端不进行视频转码。
 - **修复 ADB forward 端口冲突与视频头 EOF**：使用 `adb forward tcp:0` 让 ADB 自己分配空闲端口；启动 Android scrcpy-server 时明确启用 `tunnel_forward=true`，并轮询 `/proc/net/unix` 确认 `scrcpy_<会话ID>` 监听 socket 已就绪，再建立视频和控制连接；关闭会话时精确删除本次转发。
 - **首启自动准备 scrcpy-server**：首次投屏自动从官方 GitHub Release 下载 scrcpy-server v5.0.1，校验 SHA-256 后缓存并推送到手机。用户不需要手动下载或把 JAR 放进 ZIP。
 - **单个 Go 服务**：前后端静态资源嵌入 Go 程序；不需要 Node.js、FFmpeg、Docker 或独立视频服务。
@@ -93,8 +93,8 @@ make clean
 ### 版本号
 
 - Git 仓库：`VERSION_PREFIX.提交总数`，例如 `0.1.5`；底部显示版本、短 Git Hash 和构建日期。
-- 源码 ZIP 不包含 `.git`：从 `SOURCE_VERSION` 读取版本；当前源码归档版本为 `0.1.5`。
-- 可以覆盖：`make SOURCE_VERSION=0.1.6` 或 `make VERSION_PREFIX=0.2`。
+- 源码 ZIP 不包含 `.git`：从 `SOURCE_VERSION` 读取版本；当前源码归档版本为 `0.1.8`。
+- 可以覆盖：`make SOURCE_VERSION=0.1.8` 或 `make VERSION_PREFIX=0.2`。
 
 ## 运行
 
@@ -104,13 +104,13 @@ make clean
 
 ```bash
 chmod +x dist/gomirror-linux-amd64
-./dist/gomirror-linux-amd64 -listen 0.0.0.0:17890
+./dist/gomirror-linux-amd64 -listen :17890
 ```
 
 如果 ADB 不在 PATH：
 
 ```bash
-./dist/gomirror-linux-amd64 -adb /usr/bin/adb -listen 0.0.0.0:17890
+./dist/gomirror-linux-amd64 -adb /usr/bin/adb -listen :17890
 ```
 
 ### Windows
@@ -118,7 +118,7 @@ chmod +x dist/gomirror-linux-amd64
 安装 Android Platform Tools，并将 `adb.exe` 所在目录加入 PATH，然后：
 
 ```powershell
-.\dist\gomirror-windows-amd64.exe -listen 0.0.0.0:17890
+.\dist\gomirror-windows-amd64.exe -listen :17890
 ```
 
 也可以显式指定：
@@ -266,27 +266,46 @@ adb devices -l
 ./gomirror -max-size 1600 -max-fps 45 -bit-rate 6000000
 ```
 
-服务端不解码、不转码；视频以 scrcpy 的帧包为单位转发，浏览器尽量使用 WebCodecs 硬件解码。实际 FPS 和资源占用取决于手机编码器、网络、浏览器和显卡驱动。多个设备同时投屏会分别占用手机编码器、ADB 通道和浏览器解码资源。
+服务端不解码、不转码；视频以 scrcpy 的帧包为单位转发，浏览器优先使用 WebCodecs；不支持时使用 MSE 原生 H.264 兼容播放器。实际 FPS 和资源占用取决于手机编码器、网络、浏览器和显卡驱动。多个设备同时投屏会分别占用手机编码器、ADB 通道和浏览器解码资源。
+
+### 本次性能优化与应用图标
+
+- 浏览器 H.264 Annex-B 转 AVCC 改为两遍线性扫描，不再为每个 NAL 单元创建临时对象数组，降低高帧率投屏时的 GC 压力。
+- 解码器输出改为 `requestAnimationFrame` 绘制；如果浏览器绘制跟不上，会关闭旧的待绘制帧，只保留最新画面，降低显示延迟。
+- 解码队列积压阈值从 6 帧收紧到 3 帧，避免网络/解码落后时画面越播越延迟；恢复时等待关键帧，避免破坏 H.264 参考帧链。
+- `assets/icons/` 提供 SVG、PNG、ICO 图标。Windows 在项目目录运行 `make windows` 后，执行 `powershell -ExecutionPolicy Bypass -File .\packaging\windows\create-shortcut.ps1`，即可创建带 GoMirror 图标的桌面快捷方式（图标使用 `assets/icons/gomirror.ico`）；Linux 桌面入口模板位于 `packaging/linux/gomirror.desktop`。
+
+以上优化主要降低浏览器端转换开销和排队延迟，不会改变手机端编码器能力。真实 FPS 仍取决于设备、网络和浏览器。
 
 ## 浏览器与远程访问
 
-- 使用最新版 Chrome 或 Edge，确保支持 WebCodecs。
-- 本机访问 `http://127.0.0.1:17890` 可使用浏览器安全上下文例外。
-- 局域网或公网远程访问建议配置 HTTPS 反向代理；WebCodecs 在非 localhost 场景需要安全上下文。
-- 默认随机访问令牌用于登录保护。请勿把未经 HTTPS/访问控制保护的服务直接暴露到公网。
+- **自动选择解码方式**：在 HTTPS 或 localhost 环境且浏览器支持 WebCodecs 时，使用低延迟 WebCodecs；缺少 WebCodecs、通过普通 HTTP 访问时，自动使用内置 `mse-player.js` 将 H.264 Annex-B 帧封装为 fMP4 分片，再交给浏览器原生 Media Source Extensions（MSE）播放。
+- **移动浏览器**：MSE 路径使用 `<video playsinline>`，支持手机浏览器内播放；若浏览器阻止自动播放，点一下视频区域即可开始。触控点击和滑动仍通过同一 scrcpy 控制通道发送。
+- **浏览器范围**：建议使用仍在维护的 Chrome、Edge、Firefox、Safari 或基于 Chromium 的手机浏览器，并且系统需提供 H.264 解码。极旧浏览器、禁用了 MSE/H.264 的浏览器或精简 WebView 仍可能不支持，不能保证所有浏览器都能播放。
+- 本机访问 `http://127.0.0.1:17890` 可使用 WebCodecs 的 localhost 安全上下文例外；普通 HTTP 的 IPv4/IPv6 局域网或公网访问将自动尝试 MSE 兼容播放。
+- 服务默认监听 `:17890`，用于监听本机 IPv4/IPv6 通配网卡。若系统未启用 IPv6，可按需指定 `0.0.0.0:17890`（IPv4）或 `[::]:17890`（IPv6）。
+- **公网 IPv6 检查**：域名需要存在正确的 AAAA 记录；服务器网卡需要获得可路由的公网 IPv6；操作系统/云安全组/路由器防火墙需要放行 TCP 17890。纯 IPv6 客户端也必须能路由到该 IPv6 地址。直接使用 IPv6 字面地址时，URL 必须写成 `http://[2001:db8::1234]:17890/`（方括号不可省略）；使用配置了 AAAA 记录的域名则直接访问 `http://your-domain:17890/`。
+- MSE 兼容模式可以在普通 HTTP 下播放，但 **HTTP 不会加密登录令牌和控制数据**。公网使用仍强烈建议通过 HTTPS 反向代理或 VPN 访问，不要把未加密的服务端口直接暴露给不可信网络。
 
 Nginx 反向代理示例：
 
 ```nginx
-location / {
-    proxy_pass http://127.0.0.1:17890;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name mirror.example.com;
+
+    # 配置 ssl_certificate / ssl_certificate_key 后启用 HTTPS。
+    location / {
+        proxy_pass http://127.0.0.1:17890;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
 }
 ```
 

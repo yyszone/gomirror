@@ -35,7 +35,7 @@
       <div class="sidebar-note"><span class="pulse-dot"></span><span>ADB 自动发现</span><small id="adb-state">检测中</small></div>
       <div class="sidebar-bottom">
         <div class="server-state"><span class="status-dot green"></span><div><b>服务运行中</b><small id="server-address">本地 Web 控制端</small></div></div>
-        <div class="version-line"><span id="version">v0.1.5</span><span>·</span><span id="build-date">Go backend</span></div>
+        <div class="version-line"><span id="version">v0.1.8</span><span>·</span><span id="build-date">Go backend</span></div>
         <button id="logout" class="quiet-button">退出登录</button>
       </div>
     </aside>
@@ -84,8 +84,8 @@
               <div class="toolbar-group"><button data-action="volume_down" class="tool-btn" title="音量减">−</button><button data-action="volume_up" class="tool-btn" title="音量加">＋</button><button data-action="power" class="tool-btn" title="电源">⏻</button></div>
               <div class="toolbar-group"><button id="screen-rotate" class="tool-btn" title="旋转屏幕">↻</button><button id="screen-fullscreen" class="tool-btn" title="全屏">⛶</button><button id="screen-shot" class="tool-btn" title="截图">▧</button></div>
             </div>
-            <div class="screen-wrap" id="screen-wrap"><div class="screen-placeholder" id="screen-placeholder"><div class="loader"></div><b>正在启动 scrcpy 视频服务</b><small>首次会自动下载并校验官方 scrcpy-server</small></div><canvas id="screen-canvas" tabindex="0"></canvas><div class="screen-hud"><span id="screen-resolution">等待画面</span><span id="screen-fps">-- FPS</span></div></div>
-            <div class="screen-footer"><span><i class="status-dot green"></i> H.264 · WebCodecs 硬件/软件解码</span><span>左键点击 / 按住拖动滑动 · 右键返回 · 中键主页 · 滚轮滚动</span></div>
+            <div class="screen-wrap" id="screen-wrap"><div class="screen-placeholder" id="screen-placeholder"><div class="loader"></div><b>正在启动 scrcpy 视频服务</b><small>首次会自动下载并校验官方 scrcpy-server</small></div><canvas id="screen-canvas" tabindex="0"></canvas><video id="screen-video" playsinline webkit-playsinline muted autoplay preload="auto"></video><div class="screen-hud"><span id="screen-resolution">等待画面</span><span id="screen-fps">-- FPS</span></div></div>
+            <div class="screen-footer"><span><i class="status-dot green"></i> H.264 · WebCodecs / MSE 自动适配</span><span>左键点击 / 按住拖动滑动 · 右键返回 · 中键主页 · 滚轮滚动</span></div>
             <div class="text-input-row"><input id="device-text" placeholder="输入文本并发送到手机（支持中英文，取决于设备输入法）"><button id="send-text" class="primary">发送文本</button><button id="clipboard-get" class="secondary-button">读手机剪贴板</button><button id="clipboard-set" class="secondary-button">粘贴电脑剪贴板</button></div>
           </div>
           <div class="tools-column">
@@ -109,7 +109,7 @@
           </div>
         </div>
       </section>
-      <footer class="main-footer"><span>gomirror · Lightweight Android Web Control</span><span id="footer-version">v0.1.5</span></footer>
+      <footer class="main-footer"><span>gomirror · Lightweight Android Web Control</span><span id="footer-version">v0.1.8</span></footer>
     </main>
   </div>
   <div id="logs-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="logs-title">
@@ -133,6 +133,7 @@
     </div>
   </div>
   <div id="toast-root" class="toast-root"></div>
+  <script src="/assets/mse-player.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </body>
 </html>

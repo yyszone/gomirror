@@ -19,14 +19,14 @@ cp "$ROOT/README.md" "$STAGE/linux-amd64/README.txt"
 cat > "$STAGE/windows-amd64/start.cmd" <<'BAT'
 @echo off
 cd /d "%~dp0"
-gomirror.exe -listen 0.0.0.0:17890
+gomirror.exe -listen :17890
 pause
 BAT
 cat > "$STAGE/linux-amd64/start.sh" <<'SH'
 #!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")"
-exec ./gomirror -listen 0.0.0.0:17890
+exec ./gomirror -listen :17890
 SH
 chmod +x "$STAGE/linux-amd64/start.sh"
 
@@ -40,7 +40,7 @@ for arch in linux-armv7 linux-arm64; do
 #!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")"
-exec ./gomirror -listen 0.0.0.0:17890
+exec ./gomirror -listen :17890
 SH
     chmod +x "$STAGE/$arch/start.sh"
   fi

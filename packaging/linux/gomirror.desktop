@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GoMirror
+Comment=Android 投屏与远程控制
+Exec=gomirror
+Icon=gomirror
+Terminal=true
+Categories=Utility;Network;

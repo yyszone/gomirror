@@ -10,6 +10,8 @@ import (
 )
 
 // Sink receives stream metadata, codec configuration and encoded access units.
+// Config and Frame must consume or copy data before returning; the parser reuses
+// its packet buffer to reduce per-frame allocations.
 type Sink interface {
 	Session(width, height int) error
 	Config(data []byte) error
@@ -27,6 +29,10 @@ func PumpScrcpy(ctx context.Context, r io.Reader, sink Sink) error {
 	if string(codec[:]) != "h264" {
 		return fmt.Errorf("手机返回不支持的视频编码：%q（当前只启用 H.264）", string(codec[:]))
 	}
+	// Reuse one access-unit buffer for the whole session. The sink is called
+	// synchronously and must consume payload before returning, so this avoids
+	// allocating a fresh multi-megabyte slice for every video frame.
+	var payloadBuf []byte
 	for {
 		select {
 		case <-ctx.Done():
@@ -59,7 +65,10 @@ func PumpScrcpy(ctx context.Context, r io.Reader, sink Sink) error {
 		if size == 0 || size > 32<<20 {
 			return fmt.Errorf("scrcpy 视频包长度异常：%d bytes", size)
 		}
-		payload := make([]byte, int(size))
+		if cap(payloadBuf) < int(size) {
+			payloadBuf = make([]byte, int(size))
+		}
+		payload := payloadBuf[:int(size)]
 		if _, err := io.ReadFull(r, payload); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

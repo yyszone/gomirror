@@ -66,7 +66,7 @@ type deviceCacheEntry struct {
 
 func New(cfg Config) (*Server, string, error) {
 	if cfg.Listen == "" {
-		cfg.Listen = "0.0.0.0:17890"
+		cfg.Listen = ":17890"
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = "data"
@@ -193,6 +193,9 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/assets/app.js" {
 		name = "web/app.js"
 	}
+	if r.URL.Path == "/assets/mse-player.js" {
+		name = "web/mse-player.js"
+	}
 	if r.URL.Path == "/assets/style.css" {
 		name = "web/style.css"
 	}
@@ -203,6 +206,7 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasSuffix(name, ".js") {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
 	} else if strings.HasSuffix(name, ".css") {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	} else if strings.HasSuffix(name, ".svg") {

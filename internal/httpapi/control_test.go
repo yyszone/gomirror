@@ -105,6 +105,21 @@ func TestLoginAndVersionEndpoints(t *testing.T) {
 	if faviconResp.StatusCode != http.StatusOK || !strings.Contains(faviconResp.Header.Get("Content-Type"), "image/svg+xml") {
 		t.Fatalf("favicon response invalid: status=%d content-type=%q", faviconResp.StatusCode, faviconResp.Header.Get("Content-Type"))
 	}
+	mseResp, err := http.Get(server.URL + "/assets/mse-player.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mseResp.Body.Close()
+	mseJS, err := io.ReadAll(mseResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mseResp.StatusCode != http.StatusOK || !strings.Contains(mseResp.Header.Get("Content-Type"), "javascript") || !strings.Contains(string(mseJS), "H264MSEPlayer") {
+		t.Fatalf("MSE fallback asset response invalid: status=%d content-type=%q", mseResp.StatusCode, mseResp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(page), "/assets/mse-player.js") || !strings.Contains(string(page), "screen-video") {
+		t.Fatal("device page does not load the MSE compatibility player")
+	}
 }
 
 func TestChangeLoginTokenPersistsAndRevokesOtherSessions(t *testing.T) {

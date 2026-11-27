@@ -6,7 +6,7 @@ MAIN_PKG := ./cmd/gomirror
 
 # Git 元数据存在时：版本 = VERSION_PREFIX.提交总数；源码 ZIP 无 .git 时读取 SOURCE_VERSION。
 VERSION_PREFIX ?= 0.1
-SOURCE_VERSION ?= $(shell if [ -f SOURCE_VERSION ]; then cat SOURCE_VERSION; else echo 0.1.5; fi)
+SOURCE_VERSION ?= $(shell if [ -f SOURCE_VERSION ]; then cat SOURCE_VERSION; else echo 0.1.8; fi)
 BUILD_DATE := $(shell date +%Y%m%d)
 GIT_ROOT := $(shell git rev-parse --show-toplevel 2>/dev/null)
 ifneq ($(strip $(GIT_ROOT)),)

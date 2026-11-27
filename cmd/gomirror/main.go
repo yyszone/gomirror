@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,7 +19,7 @@ import (
 )
 
 func main() {
-	listen := flag.String("listen", env("GOMIRROR_LISTEN", "0.0.0.0:17890"), "HTTP 监听地址")
+	listen := flag.String("listen", env("GOMIRROR_LISTEN", ":17890"), "HTTP 监听地址")
 	adbPath := flag.String("adb", os.Getenv("ADB"), "adb 可执行文件路径")
 	data := flag.String("data", env("GOMIRROR_DATA", "data"), "运行数据目录")
 	token := flag.String("token", os.Getenv("GOMIRROR_TOKEN"), "Web 登录令牌；首次运行留空时自动生成并持久化")
@@ -38,11 +39,11 @@ func main() {
 	}
 	defer srv.Close()
 	adbExe := adb.FindADB(*adbPath)
-	if strings.Contains(*listen, "0.0.0.0") || strings.Contains(*listen, "::") {
+	if listensOnAllInterfaces(*listen) {
 		log.Printf("警告：服务监听所有网卡。请仅在可信 LAN 或 VPN 内使用，公网访问请配置 HTTPS 反向代理。")
 	}
 	log.Printf("gomirror %s 启动中", app.Info().Version)
-	log.Printf("监听地址：http://%s", *listen)
+	log.Printf("监听地址：%s", displayListen(*listen))
 	log.Printf("ADB：%s", adbExe)
 	if accessToken != "" {
 		log.Printf("首次登录令牌：%s", accessToken)
@@ -78,4 +79,20 @@ func portFromAddr(addr string) string {
 		return addr[i+1:]
 	}
 	return addr
+}
+
+func listensOnAllInterfaces(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return strings.HasPrefix(addr, ":") || strings.Contains(addr, "0.0.0.0") || strings.Contains(addr, "[::]")
+	}
+	return host == "" || host == "0.0.0.0" || host == "::"
+}
+
+func displayListen(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil && host == "" {
+		return "http://[::]:" + port + "（IPv4/IPv6 通配监听）"
+	}
+	return "http://" + addr
 }
