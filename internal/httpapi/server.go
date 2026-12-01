@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -91,12 +92,25 @@ func New(cfg Config) (*Server, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	sessionPath := filepath.Join(cfg.DataDir, "sessions.json")
+	authSessions := map[string]time.Time{}
+	if cfg.ResetToken {
+		// Resetting the access token revokes all previously issued browser sessions.
+		if err := writeAuthSessions(sessionPath, authSessions); err != nil {
+			return nil, "", fmt.Errorf("清理旧登录会话失败：%w", err)
+		}
+	} else {
+		authSessions, err = loadAuthSessions(sessionPath)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	logs, err := opslog.New(filepath.Join(cfg.DataDir, "logs", "gomirror.log"))
 	if err != nil {
 		return nil, "", fmt.Errorf("初始化运行日志失败：%w", err)
 	}
 	s := &Server{cfg: cfg, adb: adb.Client{Path: adb.FindADB(cfg.ADBPath)}, tokenSalt: salt, tokenHash: tokenHash, logs: logs,
-		sessions: map[string]*deviceStream{}, authSessions: map[string]time.Time{}, detailsCache: map[string]deviceCacheEntry{}}
+		sessions: map[string]*deviceStream{}, authSessions: authSessions, detailsCache: map[string]deviceCacheEntry{}}
 	s.logs.Log("info", "system", "gomirror %s 初始化；ADB 路径：%s", app.Info().Version, s.adb.Path)
 	return s, initialToken, nil
 }
@@ -198,14 +212,48 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// deviceRouteIP accepts one IP address as a bookmark path segment, for example
+// /192.168.31.182 or /2409%3A8a44%3A%3A1. The path never grants device access;
+// authentication and ADB authorization are still checked independently.
+func deviceRouteIP(path string) (string, bool) {
+	segment := strings.TrimPrefix(path, "/")
+	if segment == "" || strings.Contains(segment, "/") {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(segment)
+	if err != nil {
+		return "", false
+	}
+	decoded = strings.TrimSpace(decoded)
+	decoded = strings.TrimPrefix(strings.TrimSuffix(decoded, "]"), "[")
+	if addr, parseErr := netip.ParseAddr(decoded); parseErr == nil {
+		return addr.String(), true
+	}
+	if ip := net.ParseIP(decoded); ip != nil {
+		return ip.String(), true
+	}
+	if host, _, splitErr := net.SplitHostPort(decoded); splitErr == nil {
+		host = strings.Trim(host, "[]")
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+			return addr.String(), true
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			return ip.String(), true
+		}
+	}
+	return "", false
+}
+
 func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 	// Browser-side player code changes together with the Go protocol. Do not let
 	// reverse proxies/mobile browsers keep an older embedded player or index.
 	w.Header().Set("Cache-Control", "no-store, max-age=0")
 	w.Header().Set("Pragma", "no-cache")
 	if r.URL.Path != "/" && r.URL.Path != "/favicon.svg" && !strings.HasPrefix(r.URL.Path, "/assets/") {
-		http.NotFound(w, r)
-		return
+		if _, ok := deviceRouteIP(r.URL.EscapedPath()); !ok {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	name := "web/index.html"
 	if r.URL.Path == "/favicon.svg" {
@@ -228,9 +276,8 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "web resources unavailable", 500)
 		return
 	}
-	if name == "web/app.js" {
-		// Inject the same build version returned by /api/version. This avoids
-		// maintaining a second manual frontend version that drifts in Git builds.
+	if name == "web/app.js" || name == "web/index.html" {
+		// Inject one build version into both HTML cache keys and JS runtime checks.
 		data = bytes.ReplaceAll(data, []byte("__GOMIRROR_VERSION__"), []byte(app.Info().Version))
 	}
 	if strings.HasSuffix(name, ".js") {
@@ -291,6 +338,9 @@ func (s *Server) authorized(r *http.Request) bool {
 	}
 	if time.Now().After(expires) {
 		delete(s.authSessions, c.Value)
+		if err := writeAuthSessions(filepath.Join(s.cfg.DataDir, "sessions.json"), s.authSessions); err != nil {
+			s.logs.Log("warn", "auth", "清理过期登录会话失败：%v", err)
+		}
 		return false
 	}
 	return true
@@ -334,9 +384,13 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, e := r.Cookie("gomirror_session"); e == nil {
 		s.authMu.Lock()
 		delete(s.authSessions, c.Value)
+		err := writeAuthSessions(filepath.Join(s.cfg.DataDir, "sessions.json"), s.authSessions)
 		s.authMu.Unlock()
+		if err != nil {
+			s.logs.Log("error", "auth", "退出登录后持久化会话撤销失败：%v", err)
+		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: "gomirror_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: "gomirror_session", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(1, 0)})
 	s.logs.Log("info", "auth", "用户退出登录，来源 %s", clientAddress(r))
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -383,14 +437,23 @@ func (s *Server) handleChangeToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 403, map[string]any{"error": "当前登录令牌不正确"})
 		return
 	}
+	oldAuth := authFile{Version: 1, Algorithm: "pbkdf2-sha256", Iterations: tokenIterations, Salt: hex.EncodeToString(s.tokenSalt), Hash: hex.EncodeToString(s.tokenHash)}
+	newSessions := map[string]time.Time{sid: time.Now().Add(authSessionLifetime)}
 	if err = writeAuthFile(filepath.Join(s.cfg.DataDir, "auth.json"), state); err != nil {
 		s.authMu.Unlock()
 		s.logs.Log("error", "auth", "持久化新登录令牌失败：%v", err)
 		writeJSON(w, 500, map[string]any{"error": "保存新令牌失败：" + err.Error()})
 		return
 	}
+	if err = writeAuthSessions(filepath.Join(s.cfg.DataDir, "sessions.json"), newSessions); err != nil {
+		_ = writeAuthFile(filepath.Join(s.cfg.DataDir, "auth.json"), oldAuth)
+		s.authMu.Unlock()
+		s.logs.Log("error", "auth", "持久化新登录会话失败：%v", err)
+		writeJSON(w, 500, map[string]any{"error": "保存长期登录会话失败，令牌修改已回滚：" + err.Error()})
+		return
+	}
 	s.tokenSalt, s.tokenHash = salt, hash
-	s.authSessions = map[string]time.Time{sid: time.Now().Add(24 * time.Hour)}
+	s.authSessions = newSessions
 	s.authMu.Unlock()
 	s.setSessionCookie(w, r, sid)
 	s.logs.Log("warn", "auth", "登录令牌已修改；其他浏览器会话已全部注销，来源 %s", clientAddress(r))
@@ -403,7 +466,12 @@ func (s *Server) createSession() (string, error) {
 		return "", err
 	}
 	s.authMu.Lock()
-	s.authSessions[sid] = time.Now().Add(24 * time.Hour)
+	s.authSessions[sid] = time.Now().Add(authSessionLifetime)
+	if err := writeAuthSessions(filepath.Join(s.cfg.DataDir, "sessions.json"), s.authSessions); err != nil {
+		delete(s.authSessions, sid)
+		s.authMu.Unlock()
+		return "", fmt.Errorf("保存长期登录会话失败：%w", err)
+	}
 	s.authMu.Unlock()
 	return sid, nil
 }
@@ -418,7 +486,12 @@ func newSessionID() (string, error) {
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, sid string) {
 	secureCookie := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-	http.SetCookie(w, &http.Cookie{Name: "gomirror_session", Value: sid, Path: "/", HttpOnly: true, Secure: secureCookie, SameSite: http.SameSiteStrictMode, MaxAge: 86400})
+	expires := time.Now().Add(authSessionLifetime)
+	http.SetCookie(w, &http.Cookie{
+		Name: "gomirror_session", Value: sid, Path: "/", HttpOnly: true,
+		Secure: secureCookie, SameSite: http.SameSiteLaxMode,
+		MaxAge: int(authSessionLifetime.Seconds()), Expires: expires,
+	})
 }
 func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, app.Info()) }
 

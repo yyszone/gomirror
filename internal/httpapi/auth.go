@@ -12,9 +12,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
-const tokenIterations = 200_000
+const (
+	tokenIterations = 200_000
+	// Browser sessions are persistent for ten years. Logout, token reset,
+	// or token change revokes them immediately.
+	authSessionLifetime = 10 * 365 * 24 * time.Hour
+)
 
 type authFile struct {
 	Version    int    `json:"version"`
@@ -69,8 +75,63 @@ func writeAuthFile(path string, state authFile) error {
 	if err != nil {
 		return err
 	}
+	return writePrivateFile(path, append(raw, '\n'))
+}
+
+type persistedAuthSessions struct {
+	Version  int              `json:"version"`
+	Sessions map[string]int64 `json:"sessions"`
+}
+
+func loadAuthSessions(path string) (map[string]time.Time, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]time.Time{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取登录会话文件失败：%w", err)
+	}
+	var store persistedAuthSessions
+	if err := json.Unmarshal(raw, &store); err != nil || store.Version != 1 || store.Sessions == nil {
+		return nil, errors.New("data/sessions.json 格式无效；为安全起见不会恢复其中的登录会话，请备份后删除该文件并重新登录")
+	}
+	now := time.Now()
+	result := make(map[string]time.Time, len(store.Sessions))
+	for sid, unix := range store.Sessions {
+		if len(sid) != 64 || unix <= now.Unix() {
+			continue
+		}
+		if _, err := hex.DecodeString(sid); err != nil {
+			continue
+		}
+		result[sid] = time.Unix(unix, 0)
+	}
+	return result, nil
+}
+
+func writeAuthSessions(path string, sessions map[string]time.Time) error {
+	store := persistedAuthSessions{Version: 1, Sessions: make(map[string]int64, len(sessions))}
+	now := time.Now()
+	for sid, expiry := range sessions {
+		if expiry.After(now) && len(sid) == 64 {
+			if _, err := hex.DecodeString(sid); err == nil {
+				store.Sessions[sid] = expiry.Unix()
+			}
+		}
+	}
+	raw, err := json.MarshalIndent(store, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateFile(path, append(raw, '\n'))
+}
+
+func writePrivateFile(path string, raw []byte) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".auth-*.tmp")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".gomirror-private-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -80,7 +141,7 @@ func writeAuthFile(path string, state authFile) error {
 		_ = f.Close()
 		return err
 	}
-	if _, err := f.Write(append(raw, '\n')); err != nil {
+	if _, err := f.Write(raw); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -91,8 +152,7 @@ func writeAuthFile(path string, state authFile) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	// Windows does not replace an existing destination with os.Rename.
-	// The temporary file is complete and flushed before removing the old one.
+	// Windows cannot atomically replace an existing destination with Rename.
 	if runtimeIsWindows() {
 		_ = os.Remove(path)
 	}

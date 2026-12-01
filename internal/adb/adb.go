@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,8 +118,12 @@ func (c Client) Devices(ctx context.Context) ([]Device, error) {
 				d.TransportID = kv[1]
 			}
 		}
-		if strings.Contains(d.Serial, ":") {
-			d.IP = strings.Split(d.Serial, ":")[0]
+		if host, _, splitErr := net.SplitHostPort(d.Serial); splitErr == nil {
+			d.IP = strings.Trim(host, "[]")
+		} else if strings.HasPrefix(d.Serial, "[") {
+			if end := strings.IndexByte(d.Serial, ']'); end > 1 {
+				d.IP = d.Serial[1:end]
+			}
 		}
 		devices = append(devices, d)
 	}

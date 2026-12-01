@@ -3,8 +3,26 @@
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
   const CLIENT_BUILD_VERSION = '__GOMIRROR_VERSION__';
+  function deviceIPFromPath(pathname = location.pathname) {
+    const raw = String(pathname || '').replace(/^\/+|\/+$/g, '');
+    if (!raw || raw.includes('/')) return '';
+    let value = raw;
+    try { value = decodeURIComponent(raw); } catch { return ''; }
+    value = value.replace(/^\[|\]$/g, '').trim();
+    return /^[0-9a-fA-F:.%]+$/.test(value) ? value : '';
+  }
+  function serialHost(serial) {
+    const value = String(serial || '').trim();
+    if (value.startsWith('[')) {
+      const end = value.indexOf(']');
+      return end > 0 ? value.slice(1, end) : value;
+    }
+    const first = value.indexOf(':'), last = value.lastIndexOf(':');
+    return first >= 0 && first === last ? value.slice(0, last) : value;
+  }
+  const initialDeviceIP = deviceIPFromPath();
   const savedProfile = (() => { try { const v = localStorage.getItem('gomirror_stream_profile'); return ['auto','smooth','balanced','quality'].includes(v) ? v : 'auto'; } catch { return 'auto'; } })();
-  const state = { streamProfile: savedProfile, lastRateBytes: 0, devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, receivedFrames: 0, receivedBytes: 0, receivedKeys: 0, fpsAt: 0, fpsTimer: 0, videoFrameCallback: 0, lastClientDiag: 0, controlSeq: 0, lastControlAck: 0, serverVersion: '', lastWaitingDiag: 0, lastPlayingDiag: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false, pendingTouchMove: null, touchMoveRAF: 0, droppedTouchMoves: 0, lastMoveDropDiag: 0, reconnectTimer: 0, reconnectAttempts: 0, manualStop: true };
+  const state = { routeIP: initialDeviceIP, routeAutoOpenPending: !!initialDeviceIP, streamProfile: savedProfile, lastRateBytes: 0, devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, receivedFrames: 0, receivedBytes: 0, receivedKeys: 0, fpsAt: 0, fpsTimer: 0, videoFrameCallback: 0, lastClientDiag: 0, controlSeq: 0, lastControlAck: 0, serverVersion: '', lastWaitingDiag: 0, lastPlayingDiag: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false, pendingTouchMove: null, touchMoveRAF: 0, droppedTouchMoves: 0, lastMoveDropDiag: 0, reconnectTimer: 0, reconnectAttempts: 0, manualStop: true };
   const canvas = $('#screen-canvas');
   const video = $('#screen-video');
   const inputLayer = $('#screen-input-layer');
@@ -196,10 +214,38 @@
       return {available:false,error:e.message};
     }
   }
+  function deviceForRouteIP(ip) {
+    const wanted = String(ip || '').replace(/^\[|\]$/g, '').toLowerCase();
+    return state.devices.find(d => {
+      if (d.state !== 'device') return false;
+      const candidates = [d.ip, serialHost(d.serial)].filter(Boolean);
+      return candidates.some(value => String(value).replace(/^\[|\]$/g, '').toLowerCase() === wanted);
+    });
+  }
+  function applyDeviceRoute() {
+    if (!state.routeAutoOpenPending || !state.routeIP) return;
+    const device = deviceForRouteIP(state.routeIP);
+    state.routeAutoOpenPending = false;
+    if (!device) {
+      setPage('devices');
+      toast(`地址 ${state.routeIP} 当前没有在线且已授权的设备，请检查 ADB 或重新扫描。`, 'error');
+      return;
+    }
+    openDevice(device.serial, {syncRoute:false});
+  }
+  function syncDeviceURL(serial) {
+    const device = state.devices.find(d => d.serial === serial);
+    const ip = device?.ip || serialHost(serial);
+    const target = ip && deviceIPFromPath(`/${encodeURIComponent(ip)}`) ? `/${encodeURIComponent(ip)}` : '/';
+    if (location.pathname !== target) history.pushState({gomirrorDevice:ip || ''}, '', target);
+    state.routeIP = ip || '';
+  }
+
   async function loadDevices() {
     const adbStatus = await refreshADBStatus();
     try {
       const r = await api('/api/devices'); state.devices = r.devices || []; renderDevices();
+      if (state.routeAutoOpenPending) applyDeviceRoute();
       if (!state.devices.length && adbStatus.available) $('#connect-message').textContent = 'ADB 已正常运行，但没有发现手机。请连接 USB 并确认调试授权，或填写无线调试地址。';
     } catch (e) {
       if (e.message !== '未登录') {
@@ -265,7 +311,7 @@
     });
   }
 
-  async function openDevice(serial) {
+  async function openDevice(serial, options = {}) {
     resetSecureScreenMonitor();
     if (state.ws) stopStream(false);
     clearTimeout(state.reconnectTimer); state.reconnectTimer=0; state.reconnectAttempts=0; state.manualStop=false;
@@ -276,10 +322,27 @@
     $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='正在启动 scrcpy 视频服务'; $('#screen-placeholder small').textContent='首次使用会自动下载并校验官方 scrcpy-server v5.0.1';
     canvas.style.display='none'; video.style.display='none'; inputLayer.style.display='none'; $('#stream-state').innerHTML='<i class="status-dot amber"></i>正在连接';
     setPage('control');
+    if (options.syncRoute !== false) syncDeviceURL(serial);
     connectStream(serial);
     loadFiles();
   }
-  function closeDevice() { stopStream(true); state.serial=''; setPage('devices'); loadDevices(); }
+  function closeDevice(options = {}) {
+    stopStream(true);
+    state.serial='';
+    if (options.syncRoute !== false && location.pathname !== '/') history.pushState({}, '', '/');
+    state.routeIP=''; state.routeAutoOpenPending=false;
+    setPage('devices'); loadDevices();
+  }
+  window.addEventListener('popstate', () => {
+    const ip = deviceIPFromPath();
+    if (ip) {
+      state.routeIP = ip;
+      state.routeAutoOpenPending = true;
+      if (state.devices.length) applyDeviceRoute(); else loadDevices();
+      return;
+    }
+    if (state.serial || $('#control-page').classList.contains('active-page')) closeDevice({syncRoute:false});
+  });
 
   function scheduleStreamReconnect(serial, closeEvent) {
     if (state.manualStop || state.serial !== serial || !$('#control-page').classList.contains('active-page')) return;
