@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -27,7 +28,6 @@ import (
 	"gomirror/internal/app"
 	"gomirror/internal/opslog"
 	"gomirror/internal/scrcpy"
-	h264stream "gomirror/internal/stream"
 )
 
 //go:embed web/*
@@ -53,7 +53,7 @@ type Server struct {
 	tokenHash    []byte
 	logs         *opslog.Logger
 	mu           sync.Mutex
-	sessions     map[string]bool
+	sessions     map[string]*deviceStream
 	authMu       sync.Mutex
 	authSessions map[string]time.Time
 	detailsMu    sync.Mutex
@@ -73,13 +73,13 @@ func New(cfg Config) (*Server, string, error) {
 		cfg.DataDir = "data"
 	}
 	if cfg.MaxSize <= 0 {
-		cfg.MaxSize = 1280
+		cfg.MaxSize = 1920
 	}
 	if cfg.MaxFPS <= 0 {
 		cfg.MaxFPS = 60
 	}
 	if cfg.BitRate <= 0 {
-		cfg.BitRate = 6_000_000
+		cfg.BitRate = 10_000_000
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
 		return nil, "", err
@@ -96,7 +96,7 @@ func New(cfg Config) (*Server, string, error) {
 		return nil, "", fmt.Errorf("初始化运行日志失败：%w", err)
 	}
 	s := &Server{cfg: cfg, adb: adb.Client{Path: adb.FindADB(cfg.ADBPath)}, tokenSalt: salt, tokenHash: tokenHash, logs: logs,
-		sessions: map[string]bool{}, authSessions: map[string]time.Time{}, detailsCache: map[string]deviceCacheEntry{}}
+		sessions: map[string]*deviceStream{}, authSessions: map[string]time.Time{}, detailsCache: map[string]deviceCacheEntry{}}
 	s.logs.Log("info", "system", "gomirror %s 初始化；ADB 路径：%s", app.Info().Version, s.adb.Path)
 	return s, initialToken, nil
 }
@@ -168,10 +168,23 @@ func (s *Server) Log(level, category, format string, args ...any) {
 }
 
 func (s *Server) Close() error {
-	if s == nil || s.logs == nil {
+	if s == nil {
 		return nil
 	}
-	return s.logs.Close()
+	s.mu.Lock()
+	streams := make([]*deviceStream, 0, len(s.sessions))
+	for _, ds := range s.sessions {
+		streams = append(streams, ds)
+	}
+	s.sessions = make(map[string]*deviceStream)
+	s.mu.Unlock()
+	for _, ds := range streams {
+		ds.shutdown("服务正在关闭")
+	}
+	if s.logs != nil {
+		return s.logs.Close()
+	}
+	return nil
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -204,6 +217,9 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/assets/mse-player.js" {
 		name = "web/mse-player.js"
 	}
+	if r.URL.Path == "/assets/privacy-screen.js" {
+		name = "web/privacy-screen.js"
+	}
 	if r.URL.Path == "/assets/style.css" {
 		name = "web/style.css"
 	}
@@ -211,6 +227,11 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "web resources unavailable", 500)
 		return
+	}
+	if name == "web/app.js" {
+		// Inject the same build version returned by /api/version. This avoids
+		// maintaining a second manual frontend version that drifts in Git builds.
+		data = bytes.ReplaceAll(data, []byte("__GOMIRROR_VERSION__"), []byte(app.Info().Version))
 	}
 	if strings.HasSuffix(name, ".js") {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -935,7 +956,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "websocket upgrade required", 400)
 		return
 	}
-	serial := r.URL.Query().Get("serial")
+	serial := strings.TrimSpace(r.URL.Query().Get("serial"))
 	if serial == "" {
 		http.Error(w, "missing serial", 400)
 		return
@@ -959,8 +980,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = tcp.SetNoDelay(true)
 		_ = tcp.SetKeepAlive(true)
 		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
-		// Larger buffers absorb short bursts on mobile IPv6 / WAN links without
-		// forcing the video writer to stall on every large H.264 access unit.
 		_ = tcp.SetReadBuffer(256 << 10)
 		_ = tcp.SetWriteBuffer(1 << 20)
 	}
@@ -969,13 +988,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err = rw.Flush(); err != nil {
 		return
 	}
-	s.logs.Log("info", "stream", "收到投屏连接请求：%s，来源 %s", serial, clientAddress(r))
+
 	mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
 	if mode != "webcodecs" && mode != "mse" {
 		mode = "mse"
 	}
-	if err = s.streamToWebSocket(r.Context(), conn, serial, mode); err != nil {
-		s.logs.Log("error", "stream", "设备 %s 投屏失败：%v", serial, err)
+	requestedProfile := normalizeStreamProfile(r.URL.Query().Get("profile"))
+	localNetwork := isLANRequest(r)
+	profile := resolveRequestedStreamProfile(requestedProfile, localNetwork)
+	s.logs.Log("info", "stream", "收到设备 %s 的浏览器连接：来源=%s LAN=%t 解码=%s 请求画质=%s 实际画质=%s", serial, clientAddress(r), localNetwork, mode, requestedProfile, profile)
+	if err = s.streamToWebSocket(r.Context(), conn, serial, mode, profile, requestedProfile, localNetwork); err != nil {
+		s.logs.Log("error", "stream", "设备 %s 浏览器会话结束：%v", serial, err)
 		msg, _ := json.Marshal(map[string]string{"type": "error", "error": err.Error()})
 		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 		_ = writeWSFrame(conn, 1, msg)
@@ -986,118 +1009,196 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	_ = writeWSClose(conn, 1000, "closed")
 }
 
-func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial, mode string) error {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	s.mu.Lock()
-	if s.sessions[serial] {
-		s.mu.Unlock()
-		s.logs.Log("warn", "stream", "设备 %s 已存在投屏会话，拒绝重复会话", serial)
-		return errors.New("该设备已经在另一个浏览器窗口投屏，请先关闭已有投屏")
-	}
-	s.sessions[serial] = true
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.sessions, serial); s.mu.Unlock() }()
-
-	streamConfig := scrcpy.Config{
-		ADBPath: s.adb.Path, Serial: serial, DataDir: s.cfg.DataDir,
-		MaxSize: s.cfg.MaxSize, MaxFPS: s.cfg.MaxFPS, BitRate: s.cfg.BitRate,
-	}
-	// MSE is a browser-managed software/hardware pipeline with a higher
-	// append/queue overhead than WebCodecs. On plain HTTP (common for direct
-	// IPv6 access), use a lower-cost Android encode profile to preserve
-	// responsiveness. Secure localhost/HTTPS browsers keep the full profile.
-	streamConfig = applyBrowserProfile(streamConfig, mode)
-	s.logs.Log("info", "stream", "设备 %s：启动 scrcpy-server；浏览器解码模式=%s，编码参数 maxSize=%d maxFPS=%d bitRate=%d iFrameInterval=1s", serial, mode, streamConfig.MaxSize, streamConfig.MaxFPS, streamConfig.BitRate)
-	session, err := scrcpy.Start(ctx, streamConfig)
+func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial, mode, profile, requestedProfile string, localNetwork bool) error {
+	ds, created, err := s.getOrCreateDeviceStream(serial, mode, profile)
 	if err != nil {
-		return fmt.Errorf("设备 %s scrcpy 会话初始化失败：%w", serial, err)
+		return err
 	}
-	s.logs.Log("info", "stream", "设备 %s：scrcpy 视频和控制通道已建立", serial)
-	defer session.Close()
-	// Canceling the browser's WebSocket read loop must also interrupt a blocked
-	// video read immediately, even on a static screen or slow encoder.
-	go func() {
-		<-ctx.Done()
-		if session.Video != nil {
-			_ = session.Video.Close()
+	if created {
+		if err := ds.startInitial(mode, profile, requestedProfile == "auto"); err != nil {
+			ds.markReady(err)
+			s.removeDeviceStream(ds)
+			return fmt.Errorf("设备 %s scrcpy 会话初始化失败：%w", serial, err)
 		}
-		if session.Control != nil {
-			_ = session.Control.Close()
+		ds.markReady(nil)
+	}
+	select {
+	case <-ds.ready:
+	case <-parent.Done():
+		if created {
+			s.removeDeviceStream(ds)
+			ds.shutdown("首个浏览器在共享会话建立期间断开")
 		}
-	}()
+		return nil
+	}
+	if ds.startErr != nil {
+		return ds.startErr
+	}
 
-	st := &stream{adb: s.adb, serial: serial, session: session, logs: s.logs,
-		controller: &scrcpy.Controller{Conn: session.Control}}
-	out := &wsOutput{conn: ws}
-	readDone := make(chan error, 1)
-	go func() {
-		readErr := readWSMessages(ctx, ws, st, out)
-		readDone <- readErr
-		if readErr != nil && ctx.Err() == nil {
-			s.logs.Log("warn", "stream", "设备 %s 浏览器 WebSocket 读取结束：%v", serial, readErr)
-		}
-		cancel()
-	}()
-	// Mobile browsers may throttle JavaScript timers in background tabs. Do
-	// not depend only on the page's 15-second JSON heartbeat: server-originated
-	// WebSocket Ping frames are answered by the browser networking stack even
-	// when page timers are delayed. This also keeps IPv6/NAT paths active.
-	go func() {
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := out.send(9, []byte("gomirror-keepalive")); err != nil {
-					s.logs.Log("warn", "stream", "设备 %s 发送 WebSocket Ping 失败：%v", serial, err)
-					cancel()
-					return
-				}
+	// If an auto-managed remote session started in smooth mode, a later LAN
+	// viewer may upgrade it to quality mode. Manual device-wide choices are
+	// respected, and WAN viewers never downgrade an existing shared session.
+	if !created && requestedProfile == "auto" && localNetwork {
+		ds.mu.Lock()
+		shouldUpgrade := shouldPromoteAutoLANProfile(ds.profile, ds.automaticProfile, requestedProfile == "auto", localNetwork)
+		ds.mu.Unlock()
+		if shouldUpgrade {
+			if err := ds.reconfigure("quality", true); err != nil {
+				return fmt.Errorf("局域网自动提升画质失败：%w", err)
 			}
 		}
-	}()
-	go func() {
-		readErr := session.ReadDeviceMessages(ctx,
-			func(value string) {
-				p, _ := json.Marshal(map[string]string{"type": "clipboard", "text": value})
-				_ = out.send(1, p)
-			},
-			func(seq uint64) {
-				p, _ := json.Marshal(map[string]any{"type": "clipboard-ack", "sequence": seq})
-				_ = out.send(1, p)
-			},
-		)
-		if readErr != nil && !errors.Is(readErr, context.Canceled) {
-			s.logs.Log("warn", "control", "设备 %s 控制回传通道结束：%v", serial, readErr)
-		}
-	}()
-	err = h264stream.PumpScrcpy(ctx, session.Video, &h264SocketSink{out: out, stream: st, started: time.Now(), report: time.Now()})
-	if errors.Is(err, context.Canceled) {
-		// Distinguish a normal browser close from an actual WebSocket read
-		// failure. This prevents a deliberate close from being reported as a
-		// failed scrcpy session and gives the browser a clean close handshake.
-		select {
-		case readErr := <-readDone:
-			err = readErr
-		default:
-			err = nil
-		}
 	}
-	if err != nil && !errors.Is(err, context.Canceled) {
-		detail := session.Diagnostics()
-		if detail != "" {
-			err = fmt.Errorf("%w；诊断信息：%s", err, detail)
+
+	viewerCtx, viewerCancel := context.WithCancel(parent)
+	viewer := &streamViewer{conn: ws, out: &wsOutput{conn: ws}, queue: make(chan streamPacket, streamViewerQueueSize), ctx: viewerCtx, cancel: viewerCancel}
+	viewerCount, activeProfile, err := ds.addViewer(viewer)
+	if err != nil {
+		viewerCancel()
+		if created {
+			s.removeDeviceStream(ds)
+			ds.shutdown("首个浏览器无法加入共享视频队列")
 		}
+		return err
 	}
-	if err != nil && !errors.Is(err, context.Canceled) {
-		s.logs.Log("error", "stream", "设备 %s 视频流中断：%v", serial, err)
+	defer func() {
+		ds.detachViewer(viewer)
+		viewerCancel()
+	}()
+
+	if created {
+		ds.server.logs.Log("info", "stream", "设备 %s 已启动共享 scrcpy 上游，会话画质=%s；首个浏览器已加入", serial, activeProfile)
 	} else {
-		s.logs.Log("info", "stream", "设备 %s 投屏连接已结束", serial)
+		ds.server.logs.Log("info", "stream", "设备 %s：新浏览器加入共享投屏，当前观看窗口=%d，当前画质=%s", serial, viewerCount, activeProfile)
 	}
-	return err
+	info, _ := json.Marshal(map[string]any{
+		"type": "session-info", "profile": activeProfile, "requestedProfile": requestedProfile,
+		"viewers": viewerCount, "shared": !created, "automatic": requestedProfile == "auto",
+	})
+	_ = viewer.out.send(1, info)
+	if !created && requestedProfile != "auto" && requestedProfile != activeProfile {
+		active, _ := json.Marshal(map[string]any{"type": "profile-active", "profile": activeProfile, "message": "该设备正在被其他浏览器共享投屏，已沿用当前画质；切换画质会同步影响所有窗口。"})
+		_ = viewer.out.send(1, active)
+	}
+
+	st := &stream{
+		adb: s.adb, serial: serial, controller: ds.controller, logs: s.logs,
+		shared: ds, viewer: viewer, localNetwork: localNetwork, dimensions: &ds.dimensions,
+	}
+	writeDone := make(chan error, 1)
+	go func() { writeDone <- ds.writeViewer(viewer) }()
+	readDone := make(chan error, 1)
+	go func() { readDone <- readWSMessages(viewerCtx, ws, st, viewer.out) }()
+
+	var result error
+	select {
+	case result = <-readDone:
+	case result = <-writeDone:
+	case <-parent.Done():
+	case <-ds.ctx.Done():
+		result = errors.New("设备共享投屏会话已结束")
+	}
+	viewerCancel()
+	_ = ws.Close()
+	select {
+	case <-writeDone:
+	case <-time.After(250 * time.Millisecond):
+	}
+	if parent.Err() != nil || (result != nil && (errors.Is(result, net.ErrClosed) || strings.Contains(strings.ToLower(result.Error()), "closed network connection"))) {
+		return nil
+	}
+	return result
+}
+
+func (s *Server) getOrCreateDeviceStream(serial, mode, profile string) (*deviceStream, bool, error) {
+	s.mu.Lock()
+	if ds := s.sessions[serial]; ds != nil {
+		s.mu.Unlock()
+		select {
+		case <-ds.ready:
+			if ds.startErr != nil {
+				return nil, false, ds.startErr
+			}
+			return ds, false, nil
+		case <-ds.ctx.Done():
+			return nil, false, errors.New("设备共享投屏正在关闭，请重新连接")
+		case <-time.After(3 * time.Minute):
+			return nil, false, errors.New("等待设备共享投屏启动超时")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ds := &deviceStream{
+		server: s, serial: serial, mode: mode, profile: profile,
+		ctx: ctx, cancel: cancel, ready: make(chan struct{}), viewers: make(map[*streamViewer]struct{}),
+	}
+	s.sessions[serial] = ds
+	s.mu.Unlock()
+	return ds, true, nil
+}
+
+func (s *Server) removeDeviceStream(ds *deviceStream) {
+	if ds == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.sessions[ds.serial] == ds {
+		delete(s.sessions, ds.serial)
+	}
+	s.mu.Unlock()
+}
+
+func isLANRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	peer := requestPeerIP(r)
+	if peer == nil {
+		return false
+	}
+	if peer.IsLoopback() || peer.IsPrivate() || peer.IsLinkLocalUnicast() {
+		return true
+	}
+	// Compare against local interface prefixes as well. Some home networks use
+	// globally routed IPv6 addresses, so IsPrivate() alone would misclassify LAN.
+	interfaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range interfaces {
+		_, network, err := net.ParseCIDR(addr.String())
+		if err == nil && network.Contains(peer) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestPeerIP(r *http.Request) net.IP {
+	if r == nil {
+		return nil
+	}
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = strings.Trim(r.RemoteAddr, "[]")
+	}
+	if host, _, ok := strings.Cut(remoteHost, "%"); ok {
+		remoteHost = host
+	}
+	remoteIP := net.ParseIP(remoteHost)
+	// Honor forwarded client addresses only when the immediate peer is a local
+	// reverse proxy. A public peer cannot select its own LAN quality tier by
+	// forging X-Forwarded-For.
+	if remoteIP != nil && (remoteIP.IsLoopback() || remoteIP.IsPrivate() || remoteIP.IsLinkLocalUnicast()) {
+		if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); forwarded != "" {
+			forwarded = strings.Trim(forwarded, "[]")
+			if host, _, ok := strings.Cut(forwarded, "%"); ok {
+				forwarded = host
+			}
+			if ip := net.ParseIP(forwarded); ip != nil {
+				return ip
+			}
+		}
+	}
+	return remoteIP
 }
 
 func minPositive(value, ceiling int) int {
@@ -1107,12 +1208,57 @@ func minPositive(value, ceiling int) int {
 	return value
 }
 
-func applyBrowserProfile(cfg scrcpy.Config, mode string) scrcpy.Config {
-	if mode == "mse" {
-		cfg.MaxSize = minPositive(cfg.MaxSize, 1024)
-		cfg.MaxFPS = minPositive(cfg.MaxFPS, 30)
-		cfg.BitRate = minPositive(cfg.BitRate, 3_500_000)
+type streamProfile struct {
+	name                                          string
+	webCodecsSize, webCodecsFPS, webCodecsBitRate int
+	mseSize, mseFPS, mseBitRate                   int
+	iFrameInterval                                int
+}
+
+var streamProfiles = map[string]streamProfile{
+	"smooth":   {name: "流畅优先", webCodecsSize: 960, webCodecsFPS: 60, webCodecsBitRate: 2_500_000, mseSize: 800, mseFPS: 45, mseBitRate: 1_800_000, iFrameInterval: 1},
+	"balanced": {name: "均衡", webCodecsSize: 1280, webCodecsFPS: 60, webCodecsBitRate: 6_000_000, mseSize: 1024, mseFPS: 30, mseBitRate: 3_500_000, iFrameInterval: 1},
+	"quality":  {name: "画质优先", webCodecsSize: 1920, webCodecsFPS: 60, webCodecsBitRate: 10_000_000, mseSize: 1600, mseFPS: 45, mseBitRate: 7_000_000, iFrameInterval: 2},
+}
+
+func normalizeStreamProfile(profile string) string {
+	profile = strings.ToLower(strings.TrimSpace(profile))
+	if profile == "auto" {
+		return "auto"
 	}
+	if _, ok := streamProfiles[profile]; !ok {
+		return "balanced"
+	}
+	return profile
+}
+
+func resolveRequestedStreamProfile(requested string, localNetwork bool) string {
+	requested = normalizeStreamProfile(requested)
+	if requested != "auto" {
+		return requested
+	}
+	if localNetwork {
+		return "quality"
+	}
+	return "smooth"
+}
+
+// A LAN viewer may promote an automatically selected WAN stream to quality.
+// Manual device-wide choices are respected, and WAN viewers never downgrade it.
+func shouldPromoteAutoLANProfile(currentProfile string, currentAutomatic, requestedAutomatic, localNetwork bool) bool {
+	return localNetwork && requestedAutomatic && currentAutomatic && currentProfile != "quality"
+}
+
+func applyStreamProfile(cfg scrcpy.Config, mode, profile string) scrcpy.Config {
+	p := streamProfiles[normalizeStreamProfile(profile)]
+	maxSize, maxFPS, bitRate := p.webCodecsSize, p.webCodecsFPS, p.webCodecsBitRate
+	if mode == "mse" {
+		maxSize, maxFPS, bitRate = p.mseSize, p.mseFPS, p.mseBitRate
+	}
+	cfg.MaxSize = minPositive(cfg.MaxSize, maxSize)
+	cfg.MaxFPS = minPositive(cfg.MaxFPS, maxFPS)
+	cfg.BitRate = minPositive(cfg.BitRate, bitRate)
+	cfg.IFrameInterval = p.iFrameInterval
 	return cfg
 }
 
@@ -1122,10 +1268,13 @@ type stream struct {
 	dimMu           sync.RWMutex
 	width           int
 	height          int
-	session         *scrcpy.Session
+	dimensions      *streamDimensions
 	controller      *scrcpy.Controller
+	shared          *deviceStream
+	viewer          *streamViewer
+	localNetwork    bool
 	logs            *opslog.Logger
-	touchMoves      uint64 // readWSMessages owns these counters
+	touchMoves      uint64 // owned by this browser WebSocket reader
 	touchWrites     uint64
 	touchSlowWrites uint64
 	touchWriteTotal time.Duration
@@ -1133,96 +1282,28 @@ type stream struct {
 	touchLastReport time.Time
 }
 
+func (st *stream) setScreenSize(width, height int) {
+	if st.dimensions != nil {
+		st.dimensions.Set(width, height)
+		return
+	}
+	st.dimMu.Lock()
+	st.width, st.height = width, height
+	st.dimMu.Unlock()
+}
+
+func (st *stream) screenSize() (int, int) {
+	if st.dimensions != nil {
+		return st.dimensions.Get()
+	}
+	st.dimMu.RLock()
+	defer st.dimMu.RUnlock()
+	return st.width, st.height
+}
+
 func (st *stream) run(args ...string) error {
 	_, err := st.adb.RunTimeout(st.serial, 8*time.Second, args...)
 	return err
-}
-
-type h264SocketSink struct {
-	out          *wsOutput
-	stream       *stream
-	frames       uint64
-	keys         uint64
-	bytes        uint64
-	started      time.Time
-	report       time.Time
-	lastFrames   uint64
-	writeElapsed time.Duration
-	writeMax     time.Duration
-	slowWrites   uint64
-}
-
-func (s *h264SocketSink) Session(width, height int) error {
-	// Use the dimensions of the actual scrcpy video stream for touch mapping.
-	// `wm size` reports the physical orientation on some Android builds and
-	// becomes transposed after rotation, making clicks land at the wrong place.
-	if s.stream != nil {
-		s.stream.dimMu.Lock()
-		s.stream.width, s.stream.height = width, height
-		s.stream.dimMu.Unlock()
-		if s.stream.logs != nil {
-			s.stream.logs.Log("info", "stream", "设备 %s 收到 scrcpy 会话尺寸：%dx%d（视频与触控坐标基准）", s.stream.serial, width, height)
-		}
-	}
-	var meta [8]byte
-	binary.BigEndian.PutUint32(meta[0:4], uint32(width))
-	binary.BigEndian.PutUint32(meta[4:8], uint32(height))
-	return s.out.sendVideo(4, 0, meta[:])
-}
-
-func (s *h264SocketSink) Config(payload []byte) error {
-	if s.stream != nil && s.stream.logs != nil {
-		s.stream.logs.Log("info", "stream", "设备 %s 收到 H.264 编码配置包：%d bytes", s.stream.serial, len(payload))
-	}
-	return s.out.sendVideo(1, 0, payload)
-}
-func (s *h264SocketSink) Frame(payload []byte, key bool, pts int64) error {
-	flags := byte(0)
-	if key {
-		flags = 2
-		s.keys++
-	}
-	s.frames++
-	s.bytes += uint64(len(payload))
-	writeStarted := time.Now()
-	if err := s.out.sendVideo(flags, uint64(pts), payload); err != nil {
-		if s.stream != nil && s.stream.logs != nil {
-			s.stream.logs.Log("error", "stream", "设备 %s 第 %d 帧经 WebSocket 发送失败：key=%t pts=%d payload=%d bytes：%v", s.stream.serial, s.frames, key, pts, len(payload), err)
-		}
-		return err
-	}
-	writeDuration := time.Since(writeStarted)
-	s.writeElapsed += writeDuration
-	if writeDuration > s.writeMax {
-		s.writeMax = writeDuration
-	}
-	if writeDuration > 100*time.Millisecond {
-		s.slowWrites++
-	}
-	now := time.Now()
-	if s.started.IsZero() {
-		s.started, s.report = now, now
-	}
-	if s.frames == 1 && s.stream != nil && s.stream.logs != nil {
-		s.stream.logs.Log("info", "stream", "设备 %s 已向浏览器发送首个 H.264 视频帧：key=%t pts=%d payload=%d bytes", s.stream.serial, key, pts, len(payload))
-	}
-	if now.Sub(s.report) >= 5*time.Second && s.stream != nil && s.stream.logs != nil {
-		elapsed := now.Sub(s.report).Seconds()
-		fps := float64(s.frames-s.lastFrames) / max(0.001, elapsed)
-		avgFPS := float64(s.frames) / max(0.001, now.Sub(s.started).Seconds())
-		intervalFrames := s.frames - s.lastFrames
-		avgWriteMS := float64(0)
-		if intervalFrames > 0 {
-			avgWriteMS = float64(s.writeElapsed.Microseconds()) / 1000 / float64(intervalFrames)
-		}
-		s.stream.logs.Log("info", "stream", "设备 %s 视频发送统计：累计 %d 帧（关键帧 %d），总计 %.2f MiB，平均 %.1f FPS，最近区间 %.1f FPS；WebSocket写入均值 %.1fms/帧，峰值 %.1fms，慢写入(>100ms) %d 次", s.stream.serial, s.frames, s.keys, float64(s.bytes)/(1024*1024), avgFPS, fps, avgWriteMS, float64(s.writeMax.Microseconds())/1000, s.slowWrites)
-		s.report = now
-		s.lastFrames = s.frames
-		s.writeElapsed = 0
-		s.writeMax = 0
-		s.slowWrites = 0
-	}
-	return nil
 }
 
 // Browser commands are translated into scrcpy's native binary control protocol.
@@ -1233,6 +1314,7 @@ type controlCommand struct {
 	Key       string  `json:"key"`
 	Text      string  `json:"text"`
 	Level     string  `json:"level"`
+	Profile   string  `json:"profile"`
 	X         int     `json:"x"`
 	Y         int     `json:"y"`
 	Width     int     `json:"width"`
@@ -1264,7 +1346,7 @@ func (o *wsOutput) sendVideo(flags byte, pts uint64, payload []byte) error {
 	binary.BigEndian.PutUint32(header[9:13], uint32(len(payload)))
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return writeWSFrameParts(o.conn, 2, header[:], payload)
+	return writeWSFramePartsTimeout(o.conn, 2, 4*time.Second, header[:], payload)
 }
 
 func readWSMessages(ctx context.Context, ws net.Conn, st *stream, out *wsOutput) error {
@@ -1362,6 +1444,21 @@ func readWSMessages(ctx context.Context, ws net.Conn, st *stream, out *wsOutput)
 			}
 			continue
 		}
+		if cmd.Type == "profile" {
+			if st.shared == nil {
+				continue
+			}
+			next := resolveRequestedStreamProfile(cmd.Profile, st.localNetwork)
+			if err := st.shared.reconfigure(next, normalizeStreamProfile(cmd.Profile) == "auto"); err != nil {
+				msg, _ := json.Marshal(map[string]any{"type": "error", "commandType": "profile", "error": err.Error()})
+				_ = out.send(1, msg)
+				continue
+			}
+			// reconfigure() broadcasts one profile-changed event to every
+			// viewer after the shared upstream has restarted. Do not send a
+			// duplicate event to all tabs here.
+			continue
+		}
 		controlStarted := time.Now()
 		if err := handleADBControl(ctx, st, &cmd); err != nil {
 			if st.logs != nil {
@@ -1432,10 +1529,23 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 	}
 	switch c.Type {
 	case "touch":
-		st.dimMu.RLock()
-		screenW, screenH := st.width, st.height
-		st.dimMu.RUnlock()
+		if st.shared != nil && st.viewer != nil {
+			switch c.Action {
+			case "down":
+				if err := st.shared.acquireTouch(st.viewer); err != nil {
+					return err
+				}
+			case "move", "up", "cancel":
+				if !st.shared.ownsTouch(st.viewer) {
+					return errors.New("当前浏览器没有触控操作权；可能另一个浏览器正在操作手机")
+				}
+			}
+		}
+		screenW, screenH := st.screenSize()
 		if screenW <= 0 || screenH <= 0 {
+			if st.shared != nil && st.viewer != nil && c.Action == "down" {
+				st.shared.releaseTouch(st.viewer)
+			}
 			return errors.New("手机视频尺寸尚未就绪，请等待画面出现后再操作")
 		}
 		vw, vh := c.Width, c.Height
@@ -1461,7 +1571,13 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 			return errors.New("未知触摸动作")
 		}
 		if err := ctrl.Touch(action, x, y, screenW, screenH); err != nil {
+			if st.shared != nil && st.viewer != nil && action == 0 {
+				st.shared.releaseTouch(st.viewer)
+			}
 			return err
+		}
+		if st.shared != nil && st.viewer != nil && (action == 1 || action == 3) {
+			st.shared.finishTouch(st.viewer)
 		}
 		if st.logs != nil && action != 2 {
 			st.logs.Log("info", "control", "触控消息已写入 scrcpy 控制通道：seq=%d action=%s，浏览器坐标=(%d,%d)/%dx%d，手机坐标=(%d,%d)/%dx%d，pointerId=-2（generic finger）", c.Seq, c.Action, c.X, c.Y, vw, vh, x, y, screenW, screenH)
@@ -1508,9 +1624,7 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 	case "clipboard-set":
 		return ctrl.SetClipboard(uint64(time.Now().UnixNano()), c.Text, true)
 	case "scroll":
-		st.dimMu.RLock()
-		screenW, screenH := st.width, st.height
-		st.dimMu.RUnlock()
+		screenW, screenH := st.screenSize()
 		if screenW <= 0 || screenH <= 0 {
 			return errors.New("手机视频尺寸尚未就绪")
 		}
@@ -1616,7 +1730,11 @@ func writeWSFrame(c net.Conn, op byte, p []byte) error {
 }
 
 func writeWSFrameParts(c net.Conn, op byte, parts ...[]byte) error {
-	_ = c.SetWriteDeadline(time.Now().Add(8 * time.Second))
+	return writeWSFramePartsTimeout(c, op, 8*time.Second, parts...)
+}
+
+func writeWSFramePartsTimeout(c net.Conn, op byte, timeout time.Duration, parts ...[]byte) error {
+	_ = c.SetWriteDeadline(time.Now().Add(timeout))
 	var total uint64
 	for _, part := range parts {
 		total += uint64(len(part))

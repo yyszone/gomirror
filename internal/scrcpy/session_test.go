@@ -60,3 +60,13 @@ func TestContainsAbstractSocket(t *testing.T) {
 		t.Fatal("unrelated socket must not match")
 	}
 }
+
+func TestBuildServerArgsUsesConfiguredKeyframeInterval(t *testing.T) {
+	args := buildServerArgs(Config{Serial: "device", IFrameInterval: 2}, "1234abcd")
+	for _, arg := range args {
+		if arg == "video_codec_options=i-frame-interval=2" {
+			return
+		}
+	}
+	t.Fatal("configured keyframe interval must be passed to scrcpy-server")
+}

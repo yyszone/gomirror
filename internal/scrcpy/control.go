@@ -41,12 +41,27 @@ type Controller struct {
 	mu   sync.Mutex
 }
 
+// ReplaceConn swaps the underlying control socket without changing the shared
+// Controller pointer held by connected browser viewers. It waits for any
+// in-flight control packet before installing the new socket.
+func (c *Controller) ReplaceConn(conn net.Conn) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.Conn = conn
+	c.mu.Unlock()
+}
+
 func (c *Controller) send(p []byte) error {
-	if c == nil || c.Conn == nil {
+	if c == nil {
 		return errors.New("scrcpy 控制通道未连接")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.Conn == nil {
+		return errors.New("scrcpy 控制通道未连接")
+	}
 	// The scrcpy control socket is a local ADB-forwarded TCP connection. A
 	// stalled write should not freeze pointer handling for several seconds.
 	// Always clear the deadline afterwards because net.Conn deadlines persist.

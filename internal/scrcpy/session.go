@@ -20,12 +20,13 @@ const remoteServerPath = "/data/local/tmp/gomirror-scrcpy-server.jar"
 
 // Config describes one low-latency Android streaming session.
 type Config struct {
-	ADBPath string
-	Serial  string
-	DataDir string
-	MaxSize int
-	MaxFPS  int
-	BitRate int
+	ADBPath        string
+	Serial         string
+	DataDir        string
+	MaxSize        int
+	MaxFPS         int
+	BitRate        int
+	IFrameInterval int // seconds between IDR frames; lower values recover faster, higher values save bandwidth
 }
 
 // Session owns the Android scrcpy process, its two ADB forward sockets and
@@ -135,7 +136,7 @@ func buildServerArgs(cfg Config, scid string) []string {
 		// A short GOP makes MSE/browser decoder recovery practical. With the
 		// default long keyframe interval, losing one reference frame could leave
 		// a browser frozen for many seconds while it waits for the next IDR.
-		"video_codec_options=i-frame-interval=1",
+		"video_codec_options=i-frame-interval=" + strconv.Itoa(defaultInt(cfg.IFrameInterval, 1)),
 		"max_size=" + strconv.Itoa(defaultInt(cfg.MaxSize, 1280)),
 		"max_fps=" + strconv.Itoa(defaultInt(cfg.MaxFPS, 30)),
 		"tunnel_forward=true", "send_device_meta=false", "send_frame_meta=true", "send_dummy_byte=false", "send_stream_meta=true",

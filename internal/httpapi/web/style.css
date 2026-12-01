@@ -62,3 +62,33 @@
   .tool-btn{min-width:26px;flex-basis:32px}
   .quick-grid button{font-size:7px}
 }
+
+/* Remote stream quality selector (desktop + narrow mobile screens). */
+.stream-profile-control{display:flex;align-items:center;gap:7px;margin-left:auto;padding:0 3px;color:#8fa1ba;font-size:10px;white-space:nowrap}
+.stream-profile-control select{height:31px;max-width:132px;border:1px solid #30435d;border-radius:8px;background:#101b2a;color:#dce8fa;padding:0 24px 0 9px;font:inherit;font-size:10px;outline:none}
+.stream-profile-control select:focus{border-color:#6b9eff}
+@media(max-width:560px){.stream-profile-control{flex:1 0 100%;justify-content:flex-end;margin:1px 2px 0}.stream-profile-control label{font-size:9px}.stream-profile-control select{height:29px;min-width:118px;max-width:160px}.screen-toolbar{row-gap:5px}}
+
+#footer-version,.version-line #version{cursor:help;text-decoration:underline dotted;text-underline-offset:3px}
+.stream-profile-control select{max-width:170px}
+
+
+/* 0.1.17: privacy-preserving fallback for persistent black/secure surfaces. */
+.secure-screen-overlay{position:absolute;inset:0;z-index:5;display:grid;place-items:center;overflow:hidden;padding:14px;background:radial-gradient(ellipse at 50% 42%,rgba(20,72,111,.42),rgba(4,10,20,.96) 68%),linear-gradient(135deg,#071421,#090e19);pointer-events:none;isolation:isolate}
+.secure-screen-grid{position:absolute;inset:0;z-index:-1;opacity:.25;background-image:linear-gradient(rgba(94,174,226,.12) 1px,transparent 1px),linear-gradient(90deg,rgba(94,174,226,.12) 1px,transparent 1px);background-size:26px 26px;mask-image:radial-gradient(ellipse at center,#000 15%,transparent 82%)}
+.secure-screen-overlay:before,.secure-screen-overlay:after{content:"";position:absolute;pointer-events:none;border:1px solid rgba(87,190,230,.28);border-radius:50%;width:min(78%,430px);aspect-ratio:1;animation:secure-orbit 18s linear infinite}
+.secure-screen-overlay:after{width:min(60%,330px);border-style:dashed;animation-direction:reverse;animation-duration:28s}
+@keyframes secure-orbit{to{transform:rotate(360deg)}}
+.secure-screen-card{position:relative;width:min(100%,510px);padding:clamp(16px,3vw,27px);text-align:center;border:1px solid rgba(91,177,220,.34);border-radius:18px;background:linear-gradient(155deg,rgba(17,37,57,.94),rgba(8,17,29,.95));box-shadow:0 22px 70px rgba(0,0,0,.52),inset 0 1px rgba(255,255,255,.06);backdrop-filter:blur(14px);pointer-events:none}
+.secure-screen-icon{width:58px;height:58px;margin:0 auto 13px;display:grid;place-items:center;border-radius:17px;color:#75d7f2;background:linear-gradient(145deg,rgba(37,119,163,.24),rgba(33,59,100,.28));border:1px solid rgba(105,207,241,.36);box-shadow:0 0 34px rgba(36,170,220,.18)}
+.secure-screen-icon svg{width:39px;height:39px}
+.secure-screen-eyebrow{font:800 9px/1.4 ui-monospace,monospace;letter-spacing:2px;color:#73c9e7}
+.secure-screen-card h3{margin:10px 0 9px;color:#eff8ff;font-size:clamp(14px,2.4vw,19px);font-weight:750}
+.secure-screen-card p{max-width:430px;margin:7px auto;color:#a9bfd2;font-size:clamp(10px,1.6vw,12px);line-height:1.75}
+.secure-screen-card .secure-screen-note{color:#788fa5;font-size:10px}
+.secure-screen-metrics{display:flex;justify-content:center;gap:14px;flex-wrap:wrap;margin:17px 0 13px;color:#6f9bb5;font:700 8px/1.5 ui-monospace,monospace;letter-spacing:.8px}
+.secure-screen-metrics span{display:inline-flex;align-items:center;gap:6px}
+.secure-screen-metrics i{width:6px;height:6px;border-radius:50%;background:#f0b85b;box-shadow:0 0 9px #f0b85b}
+.secure-screen-card button{pointer-events:auto;border:1px solid rgba(114,188,224,.32);background:rgba(28,72,102,.48);color:#c7eaff;border-radius:8px;padding:7px 16px;font-size:10px}
+.secure-screen-card button:hover{background:rgba(37,104,145,.7);border-color:#75c8eb}
+@media(max-width:560px){.secure-screen-overlay{padding:8px}.secure-screen-card{padding:14px 12px;border-radius:13px}.secure-screen-icon{width:42px;height:42px;margin-bottom:8px}.secure-screen-icon svg{width:29px;height:29px}.secure-screen-card h3{margin:7px 0;font-size:13px}.secure-screen-card p{font-size:9px;line-height:1.5}.secure-screen-card .secure-screen-note{font-size:8px}.secure-screen-metrics{margin:9px 0;gap:7px;font-size:7px}.secure-screen-card button{padding:6px 13px}}

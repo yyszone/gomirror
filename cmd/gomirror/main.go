@@ -24,9 +24,9 @@ func main() {
 	adbPath := flag.String("adb", os.Getenv("ADB"), "adb 可执行文件路径")
 	data := flag.String("data", env("GOMIRROR_DATA", "data"), "运行数据目录")
 	token := flag.String("token", os.Getenv("GOMIRROR_TOKEN"), "Web 登录令牌；首次运行留空时自动生成并持久化")
-	maxSize := flag.Int("max-size", 1280, "投屏最大边长，默认 1280")
+	maxSize := flag.Int("max-size", 1920, "投屏最大边长，默认 1920；实际受网页画质策略限制")
 	maxFPS := flag.Int("max-fps", 60, "投屏最大帧率，默认 60")
-	bitrate := flag.Int("bit-rate", 6_000_000, "视频码率，单位 bit/s，默认 6 Mbps")
+	bitrate := flag.Int("bit-rate", 10_000_000, "视频码率上限，单位 bit/s，默认 10 Mbps")
 	resetToken := flag.Bool("reset-token", false, "重置登录令牌；启动时生成/使用 -token 并显示一次，随后请移除此参数")
 	version := flag.Bool("version", false, "显示版本")
 	flag.Parse()
@@ -67,7 +67,7 @@ func main() {
 		log.Printf("登录令牌：从 %s/auth.json 读取（出于安全不会重复显示；可在网页右上角修改）。", cfg.DataDir)
 	}
 	log.Printf("视频采集：官方 scrcpy-server v5.0.1（首次投屏自动下载并校验）；ADB forward 使用 tcp:0，并启用 tunnel_forward=true；I 帧间隔 1 秒以便兼容播放器快速恢复。")
-	srv.Log("info", "system", "HTTP 服务监听 %s；ADB=%s；scrcpy-server=%s；视频参数 maxSize=%d maxFPS=%d bitRate=%d", *listen, adbExe, "v5.0.1 auto-download", *maxSize, *maxFPS, *bitrate)
+	srv.Log("info", "system", "HTTP 服务监听 %s；ADB=%s；scrcpy-server=%s；视频参数 ceilingMaxSize=%d ceilingMaxFPS=%d ceilingBitRate=%d（网页可切换远程画质策略）", *listen, adbExe, "v5.0.1 auto-download", *maxSize, *maxFPS, *bitrate)
 	httpServer := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

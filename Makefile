@@ -4,18 +4,18 @@ BUILD_DIR := build
 DIST_DIR := dist
 MAIN_PKG := ./cmd/gomirror
 
-# Git 元数据存在时：版本 = VERSION_PREFIX.提交总数；源码 ZIP 无 .git 时读取 SOURCE_VERSION。
+# Git 仓库中版本自动按提交总数递增：VERSION_PREFIX.提交总数。
+# 只有源码 ZIP（没有 .git）才使用 SOURCE_VERSION 回退值。
 VERSION_PREFIX ?= 0.1
-SOURCE_VERSION ?= $(shell if [ -f SOURCE_VERSION ]; then cat SOURCE_VERSION; else echo 0.1.14; fi)
-# RELEASE_VERSION can pin the exact release when building inside an existing
-# Git checkout (where the automatic commit-count version may be older).
-RELEASE_VERSION ?= $(SOURCE_VERSION)
+SOURCE_VERSION ?= $(shell if [ -f SOURCE_VERSION ]; then cat SOURCE_VERSION; else echo 0.1.0; fi)
+# 通常不要设置 RELEASE_VERSION；仅用于需要重现某个历史发布版本的场景。
+RELEASE_VERSION ?=
 BUILD_DATE := $(shell date +%Y%m%d)
 GIT_ROOT := $(shell git rev-parse --show-toplevel 2>/dev/null)
 ifneq ($(strip $(GIT_ROOT)),)
 COMMIT_COUNT := $(shell git rev-list --count HEAD 2>/dev/null || echo 0)
 GIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo no-git)
-GIT_MESSAGE := $(shell git log -1 --pretty=%s 2>/dev/null | tr '\n' ' ' | sed "s/'//g" | cut -c1-120)
+GIT_MESSAGE := $(shell git log -1 --pretty=%B 2>/dev/null | tr '\n' ' ' | sed "s/'/’/g" | cut -c1-500)
 VERSION := $(VERSION_PREFIX).$(COMMIT_COUNT)
 else
 COMMIT_COUNT := 0
@@ -85,8 +85,8 @@ clean:
 help:
 	@printf '%s\n' \
 	'make                 测试并编译 Windows x64 / Linux amd64 / ARMv7 / ARM64，生成 dist/ 运行包' \
-	'make                 默认使用 SOURCE_VERSION，保证源码包/旧 Git 仓库版本一致' \
-	'RELEASE_VERSION=0.1.14 make  显式固定发布版本' \
+	'Git 仓库自动使用 VERSION_PREFIX.提交总数；源码 ZIP 使用打包时写入的 SOURCE_VERSION' \
+	'RELEASE_VERSION=... make  仅在需要重现历史发布版本时覆盖自动版本' \
 	'make build           编译当前平台到 build/gomirror' \
 	'make run             编译并运行当前平台' \
 	'make dev             go run 开发模式' \

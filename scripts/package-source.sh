@@ -2,24 +2,29 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-$(cat "$ROOT/SOURCE_VERSION" 2>/dev/null || echo 0.1.14)}"
+VERSION="${1:-$(cat "$ROOT/SOURCE_VERSION" 2>/dev/null || echo 0.1.0)}"
 DIST="$ROOT/dist"
 OUT="$DIST/gomirror-v$VERSION-source.zip"
 mkdir -p "$DIST"
 rm -f "$OUT"
 
-cd "$ROOT"
-# Include source, tests, docs and build scripts only. Never include .git,
-# generated binaries, data/auth.json, cached scrcpy-server or dist recursively.
 FILES=(
   .gitignore Makefile README.md LICENSE THIRD_PARTY_NOTICES.md
   go.mod SOURCE_VERSION config.example.env
   cmd internal scripts tests assets packaging
 )
-# This project currently has no external Go modules, so go.sum may not exist.
-# Include it only when the repository actually has one.
-if [[ -f go.sum ]]; then FILES+=(go.sum); fi
+if [[ -f "$ROOT/go.sum" ]]; then FILES+=(go.sum); fi
 
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Store this build's automatic Git-count version as the no-.git fallback.
+for item in "${FILES[@]}"; do
+  cp -a "$ROOT/$item" "$TMP_DIR/"
+done
+printf '%s\n' "$VERSION" > "$TMP_DIR/SOURCE_VERSION"
+
+cd "$TMP_DIR"
 zip -qr "$OUT" "${FILES[@]}" \
   -x '*/.DS_Store' '*/.git/*' '*/data/*' '*/dist/*' '*/build/*' '*/node_modules/*' \
      '*/gomirror.log*' '*/scrcpy-server*' '*.exe' '*.dll' '*.so' '*.dylib'

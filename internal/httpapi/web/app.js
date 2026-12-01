@@ -2,8 +2,9 @@
   'use strict';
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
-  const CLIENT_BUILD_VERSION = '0.1.14';
-  const state = { devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, receivedFrames: 0, receivedBytes: 0, receivedKeys: 0, fpsAt: 0, fpsTimer: 0, videoFrameCallback: 0, lastClientDiag: 0, controlSeq: 0, lastControlAck: 0, serverVersion: '', lastWaitingDiag: 0, lastPlayingDiag: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false, pendingTouchMove: null, touchMoveRAF: 0, droppedTouchMoves: 0, lastMoveDropDiag: 0, reconnectTimer: 0, reconnectAttempts: 0, manualStop: true };
+  const CLIENT_BUILD_VERSION = '__GOMIRROR_VERSION__';
+  const savedProfile = (() => { try { const v = localStorage.getItem('gomirror_stream_profile'); return ['auto','smooth','balanced','quality'].includes(v) ? v : 'auto'; } catch { return 'auto'; } })();
+  const state = { streamProfile: savedProfile, lastRateBytes: 0, devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, receivedFrames: 0, receivedBytes: 0, receivedKeys: 0, fpsAt: 0, fpsTimer: 0, videoFrameCallback: 0, lastClientDiag: 0, controlSeq: 0, lastControlAck: 0, serverVersion: '', lastWaitingDiag: 0, lastPlayingDiag: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false, pendingTouchMove: null, touchMoveRAF: 0, droppedTouchMoves: 0, lastMoveDropDiag: 0, reconnectTimer: 0, reconnectAttempts: 0, manualStop: true };
   const canvas = $('#screen-canvas');
   const video = $('#screen-video');
   const inputLayer = $('#screen-input-layer');
@@ -15,6 +16,64 @@
   video.controls = false;
   video.addEventListener('click', () => { if (state.msePlayer && video.paused) video.play().catch(() => {}); });
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  const secureOverlay = $('#secure-screen-overlay');
+  const secureProbeCanvas = typeof OffscreenCanvas === 'function' ? new OffscreenCanvas(20, 32) : Object.assign(document.createElement('canvas'), {width:20, height:32});
+  const secureProbeCtx = secureProbeCanvas.getContext('2d', {willReadFrequently:true});
+  Object.assign(state, {secureProbeTimer:0, secureProbeSource:null, secureDarkSamples:0, secureClearSamples:0, secureOverlayDismissed:false, secureOverlayActive:false, secureLastDiag:0});
+  $('#secure-screen-dismiss')?.addEventListener('click', () => {
+    state.secureOverlayDismissed = true;
+    secureOverlay?.classList.add('hidden');
+  });
+  function resetSecureScreenMonitor() {
+    clearInterval(state.secureProbeTimer); state.secureProbeTimer = 0;
+    state.secureProbeSource = null; state.secureDarkSamples = 0; state.secureClearSamples = 0;
+    state.secureOverlayDismissed = false; state.secureOverlayActive = false;
+    secureOverlay?.classList.add('hidden');
+  }
+  function startSecureScreenMonitor(source) {
+    if (state.secureProbeTimer && state.secureProbeSource === source) return;
+    clearInterval(state.secureProbeTimer);
+    state.secureProbeSource = source;
+    state.secureDarkSamples = 0; state.secureClearSamples = 0;
+    state.secureProbeTimer = setInterval(() => {
+      const target = state.secureProbeSource === 'video' ? video : canvas;
+      if (!secureProbeCtx || !target) return;
+      if (state.secureProbeSource === 'video' && (video.readyState < 2 || video.videoWidth < 2)) return;
+      if (state.secureProbeSource === 'canvas' && (!canvas.width || !canvas.height)) return;
+      try {
+        secureProbeCtx.drawImage(target, 0, 0, 20, 32);
+        const pixels = secureProbeCtx.getImageData(0, 0, 20, 32).data;
+        const analysis = window.GomirrorPrivacyScreen?.analyzeRGBA(pixels);
+        if (!analysis) throw new Error('安全画面检测模块未加载');
+        const {meanLuma:mean,darkRatio,maxChannel} = analysis;
+        // Only classify a nearly uniform, persistently black decoded image.
+        // This is a heuristic, not proof of FLAG_SECURE (the device may be asleep or an app may display black).
+        const looksProtected = analysis.isBlack;
+        if (looksProtected) {
+          state.secureDarkSamples++;
+          state.secureClearSamples=0;
+          if (state.secureDarkSamples >= 3 && !state.secureOverlayDismissed && !state.secureOverlayActive) {
+            state.secureOverlayActive=true;
+            secureOverlay?.classList.remove('hidden');
+            if (performance.now()-state.secureLastDiag>10000) {
+              state.secureLastDiag=performance.now();
+              sendClientDiag('warn', `连续检测到近乎纯黑的视频画面（3 次采样，meanLuma=${mean.toFixed(1)} darkRatio=${darkRatio.toFixed(3)} maxChannel=${maxChannel}）。这可能是 Android 安全显示保护，也可能是息屏/应用黑屏；未读取控件树或受保护文字。`);
+            }
+          }
+        } else {
+          state.secureDarkSamples=0;
+          state.secureClearSamples++;
+          if (state.secureClearSamples>=2 && state.secureOverlayActive) {
+            state.secureOverlayActive=false;
+            secureOverlay?.classList.add('hidden');
+          }
+        }
+      } catch (error) {
+        clearInterval(state.secureProbeTimer); state.secureProbeTimer=0;
+        sendClientDiag('warn', `安全黑帧探测不可用，已关闭轻量采样：${error.message}`);
+      }
+    }, 1000);
+  }
 
   function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
   function toast(message, type = '') { const el = document.createElement('div'); el.className = `toast ${type}`; el.textContent = message; $('#toast-root').append(el); setTimeout(() => el.remove(), 3600); }
@@ -185,8 +244,29 @@
   }
   $('#back-devices').addEventListener('click', closeDevice);
   $('#stop-stream').addEventListener('click', closeDevice);
+  const profileSelect = $('#stream-profile');
+  if (profileSelect) {
+    profileSelect.value = state.streamProfile;
+    profileSelect.addEventListener('change', () => {
+      const next = ['auto','smooth','balanced','quality'].includes(profileSelect.value) ? profileSelect.value : 'auto';
+      if (next === state.streamProfile) return;
+      state.streamProfile = next;
+      try { localStorage.setItem('gomirror_stream_profile', next); } catch {}
+      const labels = {auto:'自动（局域网画质优先 / 公网流畅优先）',smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
+      if (state.serial && state.ws && state.ws.readyState === WebSocket.OPEN) {
+        toast(`正在为所有浏览器切换${labels[next]}`);
+        $('#screen-placeholder').classList.remove('hidden');
+        $('#screen-placeholder b').textContent = `正在切换${labels[next]}`;
+        $('#screen-placeholder small').textContent = '这是设备级共享画质设置，切换会同步影响所有正在观看此手机的浏览器。';
+        sendControl({type:'profile', profile:next});
+      } else {
+        toast(`已保存${labels[next]}，下次连接时生效`,'success');
+      }
+    });
+  }
 
   async function openDevice(serial) {
+    resetSecureScreenMonitor();
     if (state.ws) stopStream(false);
     clearTimeout(state.reconnectTimer); state.reconnectTimer=0; state.reconnectAttempts=0; state.manualStop=false;
     state.serial = serial; state.streamStarted=false; state.info=null; state.filePath='/sdcard'; state.rotation=0; state.screenWidth=0; state.screenHeight=0;
@@ -252,13 +332,13 @@
     $('#screen-placeholder b').textContent = hasWebCodecs ? '正在启动低延迟解码' : '正在启动兼容播放模式';
     $('#screen-placeholder small').textContent = hasWebCodecs ? 'WebCodecs 硬件/软件解码' : '浏览器原生 H.264 解码（兼容 HTTP / IPv6 访问）';
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws/stream?serial=${encodeURIComponent(serial)}&mode=${encodeURIComponent(state.decodeMode)}`);
+    const ws = new WebSocket(`${proto}//${location.host}/ws/stream?serial=${encodeURIComponent(serial)}&mode=${encodeURIComponent(state.decodeMode)}&profile=${encodeURIComponent(state.streamProfile)}`);
     ws.binaryType='arraybuffer'; state.ws=ws;
     let stableTimer=0;
     ws.onopen=()=>{
       if(state.ws!==ws)return;
       $('#stream-state').innerHTML='<i class="status-dot amber"></i>已连接，等待视频';
-      sendClientDiag('info', `前端资源版本=${CLIENT_BUILD_VERSION}；浏览器 WebSocket 已连接；协议=${location.protocol}；解码模式=${state.decodeMode}；安全上下文=${window.isSecureContext}; UA=${navigator.userAgent.slice(0,180)}`);
+      sendClientDiag('info', `前端资源版本=${CLIENT_BUILD_VERSION}；浏览器 WebSocket 已连接；协议=${location.protocol}；解码模式=${state.decodeMode}；远程画质策略=${state.streamProfile}；安全上下文=${window.isSecureContext}; UA=${navigator.userAgent.slice(0,180)}`);
       clearInterval(state.heartbeat);
       clearTimeout(stableTimer);
       stableTimer=setTimeout(()=>{if(state.ws===ws)state.reconnectAttempts=0;},30000);
@@ -272,7 +352,34 @@
       else if(typeof e.data==='string'){
         try{
           const m=JSON.parse(e.data);
-          if(m.type==='control-ack'){
+          if(m.type==='session-info'){
+            const labels={smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
+            if(m.shared && state.streamProfile!=='auto' && state.streamProfile!==m.profile){
+              state.streamProfile=m.profile; profileSelect.value=m.profile;
+              try{localStorage.setItem('gomirror_stream_profile',m.profile);}catch{}
+            }
+            if(m.shared)toast(`已加入共享投屏：${m.viewers} 个浏览器窗口，共用${labels[m.profile]||m.profile}画质和手机控制`,'success');
+            sendClientDiag('info',`共享投屏状态：shared=${!!m.shared} viewers=${m.viewers} profile=${m.profile} requested=${m.requestedProfile}`);
+          } else if(m.type==='profile-active'){
+            if(state.streamProfile!=='auto'){
+              state.streamProfile=m.profile; profileSelect.value=m.profile;
+              try{localStorage.setItem('gomirror_stream_profile',m.profile);}catch{}
+            }
+            toast(m.message||`当前设备共享画质：${m.profile}`,'info');
+          } else if(m.type==='stream-restarting'){
+            closeDecoder(); state.streamStarted=false; state.waitingKey=true;
+            canvas.style.display='none'; video.style.display='none'; inputLayer.style.display='none';
+            $('#screen-placeholder').classList.remove('hidden');
+            $('#screen-placeholder b').textContent='正在同步切换共享画质';
+            $('#screen-placeholder small').textContent=m.message||'其他浏览器更改了设备画质，视频流正在重启';
+          } else if(m.type==='profile-changed'){
+            const labels={smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
+            if(state.streamProfile!=='auto'){
+              state.streamProfile=m.profile; profileSelect.value=m.profile;
+              try{localStorage.setItem('gomirror_stream_profile',m.profile);}catch{}
+            }
+            toast(`所有窗口已切换为${labels[m.profile]||m.profile}`,'success');
+          } else if(m.type==='control-ack'){
             state.lastControlAck=Date.now();
             if(m.commandType==='touch' && (m.action==='down'||m.action==='up')) sendClientDiag('info', `触控确认已从服务端返回：${m.action} seq=${m.seq}`);
           } else if(m.type==='error' && m.commandType){
@@ -315,10 +422,11 @@
         scheduleStreamReconnect(serial,e);
       }
     };
-    state.fpsFrames=0; state.receivedFrames=0; state.receivedBytes=0; state.receivedKeys=0; state.fpsAt=performance.now(); clearInterval(state.fpsTimer);
-    state.fpsTimer=setInterval(()=>{const now=performance.now();const secs=(now-state.fpsAt)/1000;const rendered=secs>0?Math.round(state.fpsFrames/secs):0;const received=secs>0?Math.round(state.receivedFrames/secs):0;$('#screen-fps').textContent=state.decodeMode==='mse'?`${rendered} 显示 / ${received} 收到 FPS`:`${rendered} FPS`;state.fpsFrames=0;state.receivedFrames=0;state.fpsAt=now;},1000);
+    state.fpsFrames=0; state.receivedFrames=0; state.receivedBytes=0; state.receivedKeys=0; state.lastRateBytes=0; state.fpsAt=performance.now(); clearInterval(state.fpsTimer);
+    state.fpsTimer=setInterval(()=>{const now=performance.now();const secs=(now-state.fpsAt)/1000;const rendered=secs>0?Math.round(state.fpsFrames/secs):0;const received=secs>0?Math.round(state.receivedFrames/secs):0;const rate=secs>0?Math.max(0,state.receivedBytes-state.lastRateBytes)/secs/1024:0;const rateText=rate>=1024?`${(rate/1024).toFixed(2)} MB/s`:`${Math.round(rate)} KB/s`;$('#screen-fps').textContent=state.decodeMode==='mse'?`${rendered} 显示 / ${received} 收到 FPS · ${rateText}`:`${rendered} FPS · ${rateText}`;state.fpsFrames=0;state.receivedFrames=0;state.lastRateBytes=state.receivedBytes;state.fpsAt=now;},1000);
   }
   function closeDecoder() {
+    resetSecureScreenMonitor();
     try { state.decoder?.close(); } catch {}
     state.decoder=null; state.decoderCodec=''; state.waitingKey=false; state.pointer=null; inputLayer.style.display='none'; canvas.style.display='none';
     if(state.videoFrameCallback && video.cancelVideoFrameCallback){try{video.cancelVideoFrameCallback(state.videoFrameCallback);}catch{}}
@@ -395,6 +503,7 @@
         if(canvas.width!==latest.displayWidth||canvas.height!==latest.displayHeight){canvas.width=latest.displayWidth;canvas.height=latest.displayHeight;$('#screen-resolution').textContent=`${latest.displayWidth} × ${latest.displayHeight}`;updateScreenAspect(latest.displayWidth,latest.displayHeight);}
         ctx.drawImage(latest,0,0,canvas.width,canvas.height);state.fpsFrames++;
         $('#screen-placeholder').classList.add('hidden');canvas.style.display='block';inputLayer.style.display='block';$('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中';
+        if (!state.secureProbeTimer) startSecureScreenMonitor('canvas');
       } finally { latest.close(); }
     });
   }
@@ -433,11 +542,13 @@
     if(!window.GomirrorMSEPlayer || !window.GomirrorMSEPlayer.H264MSEPlayer.isSupported(cfg.codec)){
       throw new Error(`当前浏览器不支持 ${cfg.codec} 的 MSE 原生解码。请升级浏览器，或改用 Chrome / Edge / Firefox / Safari。`);
     }
+    const mseTuning = state.streamProfile === 'smooth'
+      ? {fps:45,maxQueue:4,batchSize:2,batchDelayMs:30}
+      : state.streamProfile === 'quality'
+        ? {fps:45,maxQueue:10,batchSize:4,batchDelayMs:70}
+        : {fps:30,maxQueue:6,batchSize:3,batchDelayMs:45};
     const player=new window.GomirrorMSEPlayer.H264MSEPlayer(video,{
-      fps:60,
-      maxQueue:10,
-      batchSize:2,
-      batchDelayMs:45,
+      ...mseTuning,
       onFrame(){state.receivedFrames++;},
       onStatus(message){$('#screen-placeholder small').textContent=message;sendClientDiag('warn', `MSE 状态：${message}`);},
       onStats(stats){
@@ -462,6 +573,7 @@
       state.streamStarted=true;
       $('#screen-placeholder').classList.add('hidden');
       $('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中 · 兼容模式';
+      if (!state.secureProbeTimer) startSecureScreenMonitor('video');
       const now=performance.now();
       if(now-state.lastPlayingDiag>5000){state.lastPlayingDiag=now;sendClientDiag('info', `HTMLVideoElement 恢复播放：readyState=${video.readyState} currentTime=${video.currentTime.toFixed(3)} paused=${video.paused}`);}
     };
@@ -495,7 +607,7 @@
     // Keep the decoder queue short. H.264 delta frames depend on earlier
     // reference frames, so when overloaded we resume at the next keyframe
     // rather than feeding the decoder a broken reference chain.
-    if(state.decoder.decodeQueueSize>3){state.waitingKey=true;return;}
+    if(state.decoder.decodeQueueSize>8){state.waitingKey=true;return;}
     try { state.decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Number.isFinite(timestamp)?timestamp:0,data:toAVCC(payload)})); }
     catch(e){ state.waitingKey=true; sendClientDiag('error',`WebCodecs 收到视频帧解码失败：key=${key} bytes=${payload.byteLength} pts=${timestamp}；${e.message}`); }
   }
@@ -669,5 +781,6 @@
   $('#apk-install').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;const fd=new FormData();fd.append('serial',state.serial);fd.append('file',file);toast(`正在安装 ${file.name}…`);try{const r=await api('/api/apk/install',{method:'POST',body:fd});toast(r.message||'APK 安装完成','success');loadApps();}catch(err){toast(err.message,'error');}e.target.value='';});
   $('#shell-form').addEventListener('submit',async e=>{e.preventDefault();const input=$('#shell-command');const command=input.value.trim();if(!command)return;const out=$('#shell-output');out.textContent+=`\n\n$ ${command}\n执行中…`;out.scrollTop=out.scrollHeight;input.value='';try{const r=await api('/api/shell',{method:'POST',body:JSON.stringify({serial:state.serial,command})});out.textContent=out.textContent.replace('执行中…',r.output||'(命令执行完成，无输出)');}catch(err){out.textContent=out.textContent.replace('执行中…',`错误：${err.message}`);}out.scrollTop=out.scrollHeight;});
 
-  (async()=>{try{const v=await fetch(`/api/version?ts=${Date.now()}`,{cache:'no-store'}).then(r=>r.json());state.serverVersion=String(v.version||'');$('#version').textContent=`v${v.version}`;$('#footer-version').textContent=`v${v.version} · ${v.gitHash}`;$('#build-date').textContent=v.buildDate||'Go backend';$('#server-address').textContent=location.host;document.documentElement.dataset.gomirrorVersion=v.version;document.documentElement.dataset.gomirrorClientVersion=CLIENT_BUILD_VERSION;if(String(v.version)!==CLIENT_BUILD_VERSION){$('#footer-version').textContent=`前端 ${CLIENT_BUILD_VERSION} / 服务端 ${v.version}（版本不一致）`;$('#footer-version').style.color='#fb7185';}}catch(e){$('#footer-version').textContent='版本信息读取失败';}checkAuth();})();
+  (async()=>{try{const v=await fetch(`/api/version?ts=${Date.now()}`,{cache:'no-store'}).then(r=>r.json());state.serverVersion=String(v.version||'');$('#version').textContent=`v${v.version}`;$('#footer-version').textContent=`v${v.version} · ${v.gitHash}`;const commitTitle=`Git commit ${v.gitHash||''} · ${v.commitCount||'0'}
+${v.gitMessage||'无提交说明'}`;$('#footer-version').title=commitTitle;$('#version').title=commitTitle;$('#build-date').textContent=v.buildDate||'Go backend';$('#server-address').textContent=location.host;document.documentElement.dataset.gomirrorVersion=v.version;document.documentElement.dataset.gomirrorClientVersion=CLIENT_BUILD_VERSION;if(String(v.version)!==CLIENT_BUILD_VERSION){$('#footer-version').textContent=`前端 ${CLIENT_BUILD_VERSION} / 服务端 ${v.version}（版本不一致）`;$('#footer-version').style.color='#fb7185';}}catch(e){$('#footer-version').textContent='版本信息读取失败';}checkAuth();})();
 })();
