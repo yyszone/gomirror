@@ -92,9 +92,10 @@ make clean
 
 ### 版本号
 
-- Git 仓库：`VERSION_PREFIX.提交总数`，例如 `0.1.5`；底部显示版本、短 Git Hash 和构建日期。
-- 源码 ZIP 不包含 `.git`：从 `SOURCE_VERSION` 读取版本；当前源码归档版本为 `0.1.8`。
-- 可以覆盖：`make SOURCE_VERSION=0.1.8` 或 `make VERSION_PREFIX=0.2`。
+- Git 仓库：`VERSION_PREFIX.提交总数`，历史版本曾按提交数递增；当前发布优先读取 `SOURCE_VERSION`，确保旧 Git 工作树不会回退版本。底部显示版本、短 Git Hash 和构建日期。
+- 源码 ZIP 不包含 `.git`：从 `SOURCE_VERSION` 读取版本；当前源码归档版本为 `0.1.14`。
+- 可以覆盖：`make SOURCE_VERSION=0.1.14` 或 `make VERSION_PREFIX=0.2`。
+- 在已有 Git 仓库中，如果导入新源码但 Git 提交数很少，自动版本可能仍是旧值；发布时可明确指定：`make RELEASE_VERSION=0.1.14`。
 
 ## 运行
 
@@ -135,7 +136,26 @@ http://电脑IP:17890
 
 登录时粘贴首次启动时显示的令牌。登录后可点网页右上角“修改登录令牌”，输入当前令牌并设置新令牌（6～256 个字符）。默认数据目录为当前工作目录下的 `data/`，scrcpy-server 下载缓存位于 `data/scrcpy/`，运行日志位于 `data/logs/gomirror.log`。
 
-忘记令牌时，先停止 gomirror，备份并删除 `data/auth.json`，再重新启动，程序会生成并显示一个新的初始令牌。不要把 `data/auth.json` 暴露到 Web 根目录。
+忘记令牌时，建议先停止 gomirror，使用同一个绝对数据目录执行 `./gomirror -data /绝对路径/data -reset-token`。程序会生成并显示一个新的随机令牌，同时覆盖该目录的 `auth.json`。登录成功后，务必移除 `-reset-token` 再正常启动；如果保留该参数，每次启动都会重置令牌。不要把 `data/auth.json` 暴露到 Web 根目录。
+
+## 版本不一致 / 替换旧服务
+
+页面底部版本由当前服务的 `/api/version` 返回，不是单纯的浏览器缓存标签。如果页面显示的版本和刚编译的版本不同，通常是旧进程仍占用了监听端口，或 systemd/启动脚本仍指向旧二进制。
+
+Linux 查看 17890 端口对应进程：
+
+```bash
+sudo ss -lntp 'sport = :17890'
+# 记下输出中的 pid，然后查看实际执行文件
+sudo readlink -f /proc/<PID>/exe
+ps -fp <PID>
+# 查询当前正在服务的后端版本（该接口不需要登录）
+curl -fsS http://127.0.0.1:17890/api/version
+```
+
+停止旧进程或更新对应 systemd 服务的 `ExecStart` 路径，再启动新二进制。不要只把新程序解压到另一个目录后继续重启旧服务。更新时保留原来的 `data/` 目录，以保留令牌和日志。
+
+如果在带 `.git` 的旧工作树内构建，使用 `make RELEASE_VERSION=0.1.14` 可以固定版本号；当前 Makefile 默认使用 `SOURCE_VERSION`，旧 Git 仓库也会保持发布版本一致。
 
 ## 连接手机
 
@@ -253,25 +273,31 @@ adb devices -l
 
 ## 性能参数
 
-默认投屏参数：
+默认投屏参数采用均衡配置：
 
-- 最大边长：1600
-- 最大帧率：60 FPS
-- H.264 码率：8 Mbps（默认）
+- 最大边长：1280
+- 最大帧率上限：60 FPS
+- H.264 码率：6 Mbps
+- 普通 HTTP / MSE 兼容模式自动使用 1024 / 30 FPS / 3.5 Mbps 的低解码负载配置
 - 音频：关闭
 
-可通过启动参数修改：
+这样可以降低手机 MSE 解码压力与公网带宽占用。局域网或桌面高性能浏览器可提高画质：
 
 ```bash
-./gomirror -max-size 1600 -max-fps 45 -bit-rate 6000000
+./gomirror -max-size 1600 -max-fps 60 -bit-rate 6000000
 ```
+
+若公网手机仍有卡顿，可以再降到 `-max-size 1024 -max-fps 30 -bit-rate 2500000`。修改参数后需要重启 gomirror 才会对新投屏会话生效。
 
 服务端不解码、不转码；视频以 scrcpy 的帧包为单位转发，浏览器优先使用 WebCodecs；不支持时使用 MSE 原生 H.264 兼容播放器。实际 FPS 和资源占用取决于手机编码器、网络、浏览器和显卡驱动。多个设备同时投屏会分别占用手机编码器、ADB 通道和浏览器解码资源。
 
-### 本次性能优化与应用图标
+### 0.1.13 性能与手机布局优化（历史版本）
 
-- 浏览器 H.264 Annex-B 转 AVCC 改为两遍线性扫描，不再为每个 NAL 单元创建临时对象数组，降低高帧率投屏时的 GC 压力。
-- 解码器输出改为 `requestAnimationFrame` 绘制；如果浏览器绘制跟不上，会关闭旧的待绘制帧，只保留最新画面，降低显示延迟。
+- 历史默认投屏边长/帧率/码率曾调整为 1280 / 45 FPS / 4 Mbps。0.1.14 已改为按浏览器解码能力自动选择编码配置。
+- MSE 兼容模式默认两帧批量、60ms 刷新、10 个分片的有界队列；缓冲落后时追到较新的直播位置，并在浏览器暂停后自动尝试恢复。
+- 触控移动事件按 `requestAnimationFrame` 合并，并在 WebSocket 待发送数据超过 64KiB 时跳过过期 move；down/up 不丢弃，避免拖动事件积压造成点击延迟。
+- scrcpy 控制 socket 写入超时缩短为 1.2 秒，日志会统计触控写入耗时，以及每帧 WebSocket 写入均值/峰值。
+- 手机竖屏界面隐藏占宽的侧栏，将登出、日志和令牌入口移到紧凑顶栏；控制工具栏分组换行，投屏区按实际屏幕比例自适应。
 - 解码队列积压阈值从 6 帧收紧到 3 帧，避免网络/解码落后时画面越播越延迟；恢复时等待关键帧，避免破坏 H.264 参考帧链。
 - `assets/icons/` 提供 SVG、PNG、ICO 图标。Windows 在项目目录运行 `make windows` 后，执行 `powershell -ExecutionPolicy Bypass -File .\packaging\windows\create-shortcut.ps1`，即可创建带 GoMirror 图标的桌面快捷方式（图标使用 `assets/icons/gomirror.ico`）；Linux 桌面入口模板位于 `packaging/linux/gomirror.desktop`。
 
@@ -280,9 +306,12 @@ adb devices -l
 ## 浏览器与远程访问
 
 - **自动选择解码方式**：在 HTTPS 或 localhost 环境且浏览器支持 WebCodecs 时，使用低延迟 WebCodecs；缺少 WebCodecs、通过普通 HTTP 访问时，自动使用内置 `mse-player.js` 将 H.264 Annex-B 帧封装为 fMP4 分片，再交给浏览器原生 Media Source Extensions（MSE）播放。
-- **移动浏览器**：MSE 路径使用 `<video playsinline>`，支持手机浏览器内播放；若浏览器阻止自动播放，点一下视频区域即可开始。触控点击和滑动仍通过同一 scrcpy 控制通道发送。
+- **移动浏览器**：MSE 路径使用 `<video playsinline>`，并针对 iOS 优先检测 `ManagedMediaSource`；视频元素只负责解码显示，独立透明触控层接收 Pointer Events / Touch Events，避免部分手机浏览器的原生视频层吞掉点击和滑动。触控通过 scrcpy 原生控制通道发送，并按视频实际显示矩形换算坐标。若浏览器阻止自动播放，首次触摸会尝试启动播放。
 - **浏览器范围**：建议使用仍在维护的 Chrome、Edge、Firefox、Safari 或基于 Chromium 的手机浏览器，并且系统需提供 H.264 解码。极旧浏览器、禁用了 MSE/H.264 的浏览器或精简 WebView 仍可能不支持，不能保证所有浏览器都能播放。
-- 本机访问 `http://127.0.0.1:17890` 可使用 WebCodecs 的 localhost 安全上下文例外；普通 HTTP 的 IPv4/IPv6 局域网或公网访问将自动尝试 MSE 兼容播放。
+- 本机访问 `http://127.0.0.1:17890` 可使用 WebCodecs 的 localhost 安全上下文例外；普通 HTTP 的 IPv4/IPv6 局域网或公网访问将自动尝试 MSE 兼容播放。兼容播放器会在两帧快速到达时批量提交；只有一帧时最多等待约 22ms 后提交，避免 scrcpy 屏幕变化驱动编码时静止画面更新被滞留在缓冲队列。
+- **WebSocket 保活与自动恢复**：服务端每 20 秒发送 WebSocket Ping，浏览器网络栈自动回 Pong；读取超时放宽至 75 秒，不再仅依赖可能被手机系统降频的 JavaScript 定时器。网络异常关闭（1001/1006/1011）时，网页最多自动重连 5 次；重连期间清除旧帧，避免静态截图被误认为实时画面。
+- **触控协议**：scrcpy 保留 `-1` 给鼠标指针、`-2` 给通用手指。GoMirror 的触屏 down/move/up/cancel 使用 64 位无符号值 `0xfffffffffffffffe`（即 -2），不能与鼠标指针 ID 混用。
+- MSE 兼容模式允许最多暂存 48 个访问单元，容忍短暂网络抖动，降低频繁丢弃参考帧后长时间等待下一个 IDR 的概率。
 - 服务默认监听 `:17890`，用于监听本机 IPv4/IPv6 通配网卡。若系统未启用 IPv6，可按需指定 `0.0.0.0:17890`（IPv4）或 `[::]:17890`（IPv6）。
 - **公网 IPv6 检查**：域名需要存在正确的 AAAA 记录；服务器网卡需要获得可路由的公网 IPv6；操作系统/云安全组/路由器防火墙需要放行 TCP 17890。纯 IPv6 客户端也必须能路由到该 IPv6 地址。直接使用 IPv6 字面地址时，URL 必须写成 `http://[2001:db8::1234]:17890/`（方括号不可省略）；使用配置了 AAAA 记录的域名则直接访问 `http://your-domain:17890/`。
 - MSE 兼容模式可以在普通 HTTP 下播放，但 **HTTP 不会加密登录令牌和控制数据**。公网使用仍强烈建议通过 HTTPS 反向代理或 VPN 访问，不要把未加密的服务端口直接暴露给不可信网络。
@@ -319,3 +348,28 @@ server {
 ## 第三方组件与许可
 
 gomirror 使用 Go 标准库和独立的官方 scrcpy Android 服务端二进制。scrcpy 遵循 Apache License 2.0；gomirror 本项目代码遵循仓库 `LICENSE`。scrcpy 项目和版本信息见 <https://github.com/Genymobile/scrcpy>，第三方说明见 `THIRD_PARTY_NOTICES.md`。
+
+
+## 0.1.13 手机浏览器兼容播放与屏幕比例（历史版本）
+
+- MSE 兼容播放将约 3 个 H.264 access unit 合并为一个 fMP4 media fragment，避免移动浏览器逐帧 append 导致频繁 `waiting/playing` 和缓冲边缘饥饿；低帧率时 140ms 定时器会提前提交已有帧。
+- MSE 缓冲保留窗口扩大到约 8 秒，并限制直播落后时的追帧跳转频率。
+- 手机端投屏容器从 scrcpy 会话实际视频宽高计算宽高比，竖屏/横屏自动适配屏幕可视高度，保持完整画面不裁切。
+- 前端与后端版本不一致时阻止启动投屏，避免新页面连接旧协议服务。请整包替换运行程序，不要单独复制 `web/` 静态资源。
+- `/`、`/assets/*` 和 favicon 返回 `Cache-Control: no-store`，同时脚本 URL 带版本查询参数，减少手机浏览器/反向代理缓存旧播放器。
+
+源码 ZIP 解压后默认 `make` 使用 `SOURCE_VERSION` 作为发布版本，即使在已有 Git 仓库里也不会意外回落为旧提交数版本。可用 `RELEASE_VERSION=0.1.14 make` 显式覆盖。
+
+
+## 0.1.14 实时播放恢复与令牌恢复
+
+- MSE 缓冲回收现在限制在旧历史区间，始终保留最新至少约 2.5 秒的媒体数据；修复 `currentTime` 超过 `buffered.end()` 时可能把整个 SourceBuffer 清空的问题。
+- 当播放头不在任何 buffered range 内时，播放器会有限频地跳到最新可播放区间；缓冲区被浏览器整体回收后，新分片会把 `tfdt` 时间线重新对齐到当前播放位置，避免继续追加到数十秒后的不可达时间戳。
+- MSE 增加 500ms 恢复看门狗，并在日志中报告 MediaSource 状态、缓冲区、时间线位置、最后收到帧/追加分片的时间。
+- 页面通过 WebSocket 握手告知服务端使用 WebCodecs 还是 MSE。MSE 自动使用 1024 边长、30 FPS、3.5 Mbps 上限；WebCodecs 使用命令行配置的 1280 / 60 FPS / 6 Mbps 默认值。
+- scrcpy MediaCodec I 帧间隔设为 1 秒，缩短兼容播放器丢失参考帧后的恢复等待时间。该参数使用 Android `MediaFormat` 的标准 `i-frame-interval` 编码选项。
+- 登录时自动去除令牌首尾空白，避免复制令牌时附带空格/换行导致失败。启动日志明确打印数据目录绝对路径，方便确认程序实际读取的 `auth.json`。
+- 新增 `-reset-token`：停止旧服务后，在相同 `-data` 目录启动一次 `./gomirror -data /绝对路径/data -reset-token`，程序会生成新令牌并在控制台显示一次；登录成功后务必移除 `-reset-token` 再正常启动，否则每次重启都会重置令牌。
+- 如果使用 `-token` / `GOMIRROR_TOKEN`，但 `auth.json` 已存在，默认不会覆盖现有令牌；只有明确指定 `-reset-token` 才会重置。
+
+**性能边界：** MSE 兼容模式需要浏览器封装/追加 fMP4 并经过原生媒体管线，无法保证超过桌面版 scrcpy 或 WebCodecs。低延迟优先使用 HTTPS/localhost + WebCodecs；普通 HTTP IPv6 使用 MSE 自动降载。最终 FPS 仍取决于 Android SurfaceFlinger/MediaCodec 输出、手机负载和浏览器解码能力。

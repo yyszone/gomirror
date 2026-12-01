@@ -40,6 +40,15 @@ func TestBuildServerArgsUsesForwardTunnel(t *testing.T) {
 	if !found {
 		t.Fatal("scrcpy-server must listen on its abstract socket when used with adb forward")
 	}
+	optionsFound := false
+	for _, arg := range args {
+		if arg == "video_codec_options=i-frame-interval=1" {
+			optionsFound = true
+		}
+	}
+	if !optionsFound {
+		t.Fatal("scrcpy-server must use a short keyframe interval for browser recovery")
+	}
 }
 
 func TestContainsAbstractSocket(t *testing.T) {

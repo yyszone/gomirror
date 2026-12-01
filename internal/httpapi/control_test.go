@@ -35,7 +35,7 @@ func TestLoginAndVersionEndpoints(t *testing.T) {
 		t.Fatalf("unexpected app info: %#v", info)
 	}
 
-	loginResp, err := http.Post(server.URL+"/api/login", "application/json", strings.NewReader(`{"token":"test-token"}`))
+	loginResp, err := http.Post(server.URL+"/api/login", "application/json", strings.NewReader(`{"token":"  test-token\n"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,6 +240,42 @@ func TestChangeLoginTokenPersistsAndRevokesOtherSessions(t *testing.T) {
 	}
 	if strings.Contains(string(authFile), "abc123") || strings.Contains(string(authFile), "initial-token-for-tests") {
 		t.Fatal("auth.json must store only a salted password hash, never a plaintext token")
+	}
+}
+
+func TestResetTokenConfigReplacesPersistedToken(t *testing.T) {
+	dataDir := t.TempDir()
+	adbPath := filepath.Join(t.TempDir(), "adb-not-installed")
+	first, _, err := New(Config{DataDir: dataDir, Token: "old-token-123", ADBPath: adbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.Close()
+
+	serverApp, displayedToken, err := New(Config{DataDir: dataDir, Token: "new-token-456", ResetToken: true, ADBPath: adbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverApp.Close()
+	if displayedToken != "new-token-456" {
+		t.Fatalf("reset token displayed = %q, want configured token", displayedToken)
+	}
+	server := httptest.NewServer(serverApp.Handler())
+	defer server.Close()
+
+	login := func(token string) int {
+		resp, err := http.Post(server.URL+"/api/login", "application/json", strings.NewReader(`{"token":"`+token+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := login("old-token-123"); got != http.StatusUnauthorized {
+		t.Fatalf("old token login status = %d, want 401", got)
+	}
+	if got := login("new-token-456"); got != http.StatusOK {
+		t.Fatalf("new token login status = %d, want 200", got)
 	}
 }
 

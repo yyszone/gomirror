@@ -24,9 +24,9 @@ type authFile struct {
 	Hash       string `json:"hash"`
 }
 
-func loadOrCreateAuth(dataDir, configuredToken string) (salt, hash []byte, initialToken string, err error) {
+func loadOrCreateAuth(dataDir, configuredToken string, reset bool) (salt, hash []byte, initialToken string, err error) {
 	path := filepath.Join(dataDir, "auth.json")
-	if raw, readErr := os.ReadFile(path); readErr == nil {
+	if raw, readErr := os.ReadFile(path); readErr == nil && !reset {
 		var state authFile
 		if json.Unmarshal(raw, &state) != nil || state.Version != 1 || state.Algorithm != "pbkdf2-sha256" || state.Iterations != tokenIterations {
 			return nil, nil, "", errors.New("data/auth.json 格式无效；请修复该文件或删除后重新初始化登录令牌")
@@ -40,7 +40,7 @@ func loadOrCreateAuth(dataDir, configuredToken string) (salt, hash []byte, initi
 			return nil, nil, "", errors.New("data/auth.json 中的 hash 无效")
 		}
 		return salt, hash, "", nil
-	} else if !errors.Is(readErr, os.ErrNotExist) {
+	} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 		return nil, nil, "", fmt.Errorf("读取登录配置失败：%w", readErr)
 	}
 

@@ -36,13 +36,14 @@ var webFS embed.FS
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 type Config struct {
-	Listen  string
-	ADBPath string
-	DataDir string
-	Token   string
-	MaxSize int
-	MaxFPS  int
-	BitRate int
+	Listen     string
+	ADBPath    string
+	DataDir    string
+	Token      string
+	MaxSize    int
+	MaxFPS     int
+	BitRate    int
+	ResetToken bool
 }
 
 type Server struct {
@@ -72,18 +73,21 @@ func New(cfg Config) (*Server, string, error) {
 		cfg.DataDir = "data"
 	}
 	if cfg.MaxSize <= 0 {
-		cfg.MaxSize = 1600
+		cfg.MaxSize = 1280
 	}
 	if cfg.MaxFPS <= 0 {
 		cfg.MaxFPS = 60
 	}
 	if cfg.BitRate <= 0 {
-		cfg.BitRate = 8_000_000
+		cfg.BitRate = 6_000_000
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
 		return nil, "", err
 	}
-	salt, tokenHash, initialToken, err := loadOrCreateAuth(cfg.DataDir, strings.TrimSpace(cfg.Token))
+	if abs, absErr := filepath.Abs(cfg.DataDir); absErr == nil {
+		cfg.DataDir = abs
+	}
+	salt, tokenHash, initialToken, err := loadOrCreateAuth(cfg.DataDir, strings.TrimSpace(cfg.Token), cfg.ResetToken)
 	if err != nil {
 		return nil, "", err
 	}
@@ -182,6 +186,10 @@ func securityHeaders(next http.Handler) http.Handler {
 }
 
 func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
+	// Browser-side player code changes together with the Go protocol. Do not let
+	// reverse proxies/mobile browsers keep an older embedded player or index.
+	w.Header().Set("Cache-Control", "no-store, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
 	if r.URL.Path != "/" && r.URL.Path != "/favicon.svg" && !strings.HasPrefix(r.URL.Path, "/assets/") {
 		http.NotFound(w, r)
 		return
@@ -206,7 +214,6 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasSuffix(name, ".js") {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
 	} else if strings.HasSuffix(name, ".css") {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	} else if strings.HasSuffix(name, ".svg") {
@@ -280,12 +287,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "请求格式错误"})
 		return
 	}
+	// Clipboard/password managers occasionally append a newline or surrounding
+	// spaces. The token itself is generated as hex or entered as plain text, so
+	// trimming outer whitespace is safe and avoids confusing login failures.
+	in.Token = strings.TrimSpace(in.Token)
 	s.authMu.Lock()
 	valid := verifyAuthToken(in.Token, s.tokenSalt, s.tokenHash)
 	s.authMu.Unlock()
 	if !valid {
 		s.logs.Log("warn", "auth", "登录失败：访问令牌不匹配，来源 %s", clientAddress(r))
-		writeJSON(w, 401, map[string]any{"error": "访问令牌不正确"})
+		writeJSON(w, 401, map[string]any{"error": "访问令牌不正确。请确认使用的是当前实例对应的令牌；如果刚替换程序、切换工作目录或忘记令牌，请使用同一个 -data 数据目录，并通过 -reset-token 重置。"})
 		return
 	}
 	sid, err := s.createSession()
@@ -324,6 +335,7 @@ func (s *Server) handleChangeToken(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
+	in.CurrentToken = strings.TrimSpace(in.CurrentToken)
 	in.NewToken = strings.TrimSpace(in.NewToken)
 	if len(in.NewToken) < 6 || len(in.NewToken) > 256 {
 		writeJSON(w, 400, map[string]any{"error": "新令牌长度必须为 6～256 个字符"})
@@ -945,7 +957,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
-		_ = tcp.SetWriteBuffer(128 << 10)
+		_ = tcp.SetKeepAlive(true)
+		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
+		// Larger buffers absorb short bursts on mobile IPv6 / WAN links without
+		// forcing the video writer to stall on every large H.264 access unit.
+		_ = tcp.SetReadBuffer(256 << 10)
+		_ = tcp.SetWriteBuffer(1 << 20)
 	}
 	accept := sha1.Sum([]byte(key + wsGUID))
 	fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(accept[:]))
@@ -953,7 +970,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logs.Log("info", "stream", "收到投屏连接请求：%s，来源 %s", serial, clientAddress(r))
-	if err = s.streamToWebSocket(r.Context(), conn, serial); err != nil {
+	mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+	if mode != "webcodecs" && mode != "mse" {
+		mode = "mse"
+	}
+	if err = s.streamToWebSocket(r.Context(), conn, serial, mode); err != nil {
 		s.logs.Log("error", "stream", "设备 %s 投屏失败：%v", serial, err)
 		msg, _ := json.Marshal(map[string]string{"type": "error", "error": err.Error()})
 		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -965,7 +986,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	_ = writeWSClose(conn, 1000, "closed")
 }
 
-func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial string) error {
+func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial, mode string) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	s.mu.Lock()
@@ -978,11 +999,17 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial s
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.sessions, serial); s.mu.Unlock() }()
 
-	s.logs.Log("info", "stream", "设备 %s：开始检查屏幕信息并启动 scrcpy-server", serial)
-	session, err := scrcpy.Start(ctx, scrcpy.Config{
+	streamConfig := scrcpy.Config{
 		ADBPath: s.adb.Path, Serial: serial, DataDir: s.cfg.DataDir,
 		MaxSize: s.cfg.MaxSize, MaxFPS: s.cfg.MaxFPS, BitRate: s.cfg.BitRate,
-	})
+	}
+	// MSE is a browser-managed software/hardware pipeline with a higher
+	// append/queue overhead than WebCodecs. On plain HTTP (common for direct
+	// IPv6 access), use a lower-cost Android encode profile to preserve
+	// responsiveness. Secure localhost/HTTPS browsers keep the full profile.
+	streamConfig = applyBrowserProfile(streamConfig, mode)
+	s.logs.Log("info", "stream", "设备 %s：启动 scrcpy-server；浏览器解码模式=%s，编码参数 maxSize=%d maxFPS=%d bitRate=%d iFrameInterval=1s", serial, mode, streamConfig.MaxSize, streamConfig.MaxFPS, streamConfig.BitRate)
+	session, err := scrcpy.Start(ctx, streamConfig)
 	if err != nil {
 		return fmt.Errorf("设备 %s scrcpy 会话初始化失败：%w", serial, err)
 	}
@@ -1003,7 +1030,35 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial s
 	st := &stream{adb: s.adb, serial: serial, session: session, logs: s.logs,
 		controller: &scrcpy.Controller{Conn: session.Control}}
 	out := &wsOutput{conn: ws}
-	go func() { readWSMessages(ctx, ws, st, out); cancel() }()
+	readDone := make(chan error, 1)
+	go func() {
+		readErr := readWSMessages(ctx, ws, st, out)
+		readDone <- readErr
+		if readErr != nil && ctx.Err() == nil {
+			s.logs.Log("warn", "stream", "设备 %s 浏览器 WebSocket 读取结束：%v", serial, readErr)
+		}
+		cancel()
+	}()
+	// Mobile browsers may throttle JavaScript timers in background tabs. Do
+	// not depend only on the page's 15-second JSON heartbeat: server-originated
+	// WebSocket Ping frames are answered by the browser networking stack even
+	// when page timers are delayed. This also keeps IPv6/NAT paths active.
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := out.send(9, []byte("gomirror-keepalive")); err != nil {
+					s.logs.Log("warn", "stream", "设备 %s 发送 WebSocket Ping 失败：%v", serial, err)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 	go func() {
 		readErr := session.ReadDeviceMessages(ctx,
 			func(value string) {
@@ -1019,7 +1074,18 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial s
 			s.logs.Log("warn", "control", "设备 %s 控制回传通道结束：%v", serial, readErr)
 		}
 	}()
-	err = h264stream.PumpScrcpy(ctx, session.Video, h264SocketSink{out: out, stream: st})
+	err = h264stream.PumpScrcpy(ctx, session.Video, &h264SocketSink{out: out, stream: st, started: time.Now(), report: time.Now()})
+	if errors.Is(err, context.Canceled) {
+		// Distinguish a normal browser close from an actual WebSocket read
+		// failure. This prevents a deliberate close from being reported as a
+		// failed scrcpy session and gives the browser a clean close handshake.
+		select {
+		case readErr := <-readDone:
+			err = readErr
+		default:
+			err = nil
+		}
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		detail := session.Diagnostics()
 		if detail != "" {
@@ -1034,15 +1100,37 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial s
 	return err
 }
 
+func minPositive(value, ceiling int) int {
+	if value <= 0 || value > ceiling {
+		return ceiling
+	}
+	return value
+}
+
+func applyBrowserProfile(cfg scrcpy.Config, mode string) scrcpy.Config {
+	if mode == "mse" {
+		cfg.MaxSize = minPositive(cfg.MaxSize, 1024)
+		cfg.MaxFPS = minPositive(cfg.MaxFPS, 30)
+		cfg.BitRate = minPositive(cfg.BitRate, 3_500_000)
+	}
+	return cfg
+}
+
 type stream struct {
-	adb        adb.Client
-	serial     string
-	dimMu      sync.RWMutex
-	width      int
-	height     int
-	session    *scrcpy.Session
-	controller *scrcpy.Controller
-	logs       *opslog.Logger
+	adb             adb.Client
+	serial          string
+	dimMu           sync.RWMutex
+	width           int
+	height          int
+	session         *scrcpy.Session
+	controller      *scrcpy.Controller
+	logs            *opslog.Logger
+	touchMoves      uint64 // readWSMessages owns these counters
+	touchWrites     uint64
+	touchSlowWrites uint64
+	touchWriteTotal time.Duration
+	touchWriteMax   time.Duration
+	touchLastReport time.Time
 }
 
 func (st *stream) run(args ...string) error {
@@ -1051,11 +1139,20 @@ func (st *stream) run(args ...string) error {
 }
 
 type h264SocketSink struct {
-	out    *wsOutput
-	stream *stream
+	out          *wsOutput
+	stream       *stream
+	frames       uint64
+	keys         uint64
+	bytes        uint64
+	started      time.Time
+	report       time.Time
+	lastFrames   uint64
+	writeElapsed time.Duration
+	writeMax     time.Duration
+	slowWrites   uint64
 }
 
-func (s h264SocketSink) Session(width, height int) error {
+func (s *h264SocketSink) Session(width, height int) error {
 	// Use the dimensions of the actual scrcpy video stream for touch mapping.
 	// `wm size` reports the physical orientation on some Android builds and
 	// becomes transposed after rotation, making clicks land at the wrong place.
@@ -1064,7 +1161,7 @@ func (s h264SocketSink) Session(width, height int) error {
 		s.stream.width, s.stream.height = width, height
 		s.stream.dimMu.Unlock()
 		if s.stream.logs != nil {
-			s.stream.logs.Log("info", "control", "设备 %s 触控坐标尺寸已同步为视频尺寸 %dx%d", s.stream.serial, width, height)
+			s.stream.logs.Log("info", "stream", "设备 %s 收到 scrcpy 会话尺寸：%dx%d（视频与触控坐标基准）", s.stream.serial, width, height)
 		}
 	}
 	var meta [8]byte
@@ -1073,23 +1170,69 @@ func (s h264SocketSink) Session(width, height int) error {
 	return s.out.sendVideo(4, 0, meta[:])
 }
 
-func (s h264SocketSink) Config(payload []byte) error {
+func (s *h264SocketSink) Config(payload []byte) error {
+	if s.stream != nil && s.stream.logs != nil {
+		s.stream.logs.Log("info", "stream", "设备 %s 收到 H.264 编码配置包：%d bytes", s.stream.serial, len(payload))
+	}
 	return s.out.sendVideo(1, 0, payload)
 }
-func (s h264SocketSink) Frame(payload []byte, key bool, pts int64) error {
+func (s *h264SocketSink) Frame(payload []byte, key bool, pts int64) error {
 	flags := byte(0)
 	if key {
 		flags = 2
+		s.keys++
 	}
-	return s.out.sendVideo(flags, uint64(pts), payload)
+	s.frames++
+	s.bytes += uint64(len(payload))
+	writeStarted := time.Now()
+	if err := s.out.sendVideo(flags, uint64(pts), payload); err != nil {
+		if s.stream != nil && s.stream.logs != nil {
+			s.stream.logs.Log("error", "stream", "设备 %s 第 %d 帧经 WebSocket 发送失败：key=%t pts=%d payload=%d bytes：%v", s.stream.serial, s.frames, key, pts, len(payload), err)
+		}
+		return err
+	}
+	writeDuration := time.Since(writeStarted)
+	s.writeElapsed += writeDuration
+	if writeDuration > s.writeMax {
+		s.writeMax = writeDuration
+	}
+	if writeDuration > 100*time.Millisecond {
+		s.slowWrites++
+	}
+	now := time.Now()
+	if s.started.IsZero() {
+		s.started, s.report = now, now
+	}
+	if s.frames == 1 && s.stream != nil && s.stream.logs != nil {
+		s.stream.logs.Log("info", "stream", "设备 %s 已向浏览器发送首个 H.264 视频帧：key=%t pts=%d payload=%d bytes", s.stream.serial, key, pts, len(payload))
+	}
+	if now.Sub(s.report) >= 5*time.Second && s.stream != nil && s.stream.logs != nil {
+		elapsed := now.Sub(s.report).Seconds()
+		fps := float64(s.frames-s.lastFrames) / max(0.001, elapsed)
+		avgFPS := float64(s.frames) / max(0.001, now.Sub(s.started).Seconds())
+		intervalFrames := s.frames - s.lastFrames
+		avgWriteMS := float64(0)
+		if intervalFrames > 0 {
+			avgWriteMS = float64(s.writeElapsed.Microseconds()) / 1000 / float64(intervalFrames)
+		}
+		s.stream.logs.Log("info", "stream", "设备 %s 视频发送统计：累计 %d 帧（关键帧 %d），总计 %.2f MiB，平均 %.1f FPS，最近区间 %.1f FPS；WebSocket写入均值 %.1fms/帧，峰值 %.1fms，慢写入(>100ms) %d 次", s.stream.serial, s.frames, s.keys, float64(s.bytes)/(1024*1024), avgFPS, fps, avgWriteMS, float64(s.writeMax.Microseconds())/1000, s.slowWrites)
+		s.report = now
+		s.lastFrames = s.frames
+		s.writeElapsed = 0
+		s.writeMax = 0
+		s.slowWrites = 0
+	}
+	return nil
 }
 
 // Browser commands are translated into scrcpy's native binary control protocol.
 type controlCommand struct {
 	Type      string  `json:"type"`
 	Action    string  `json:"action"`
+	Seq       uint32  `json:"seq"`
 	Key       string  `json:"key"`
 	Text      string  `json:"text"`
+	Level     string  `json:"level"`
 	X         int     `json:"x"`
 	Y         int     `json:"y"`
 	Width     int     `json:"width"`
@@ -1124,12 +1267,25 @@ func (o *wsOutput) sendVideo(flags byte, pts uint64, payload []byte) error {
 	return writeWSFrameParts(o.conn, 2, header[:], payload)
 }
 
-func readWSMessages(ctx context.Context, ws net.Conn, st *stream, out *wsOutput) {
+func readWSMessages(ctx context.Context, ws net.Conn, st *stream, out *wsOutput) error {
 	for {
-		_ = ws.SetReadDeadline(time.Now().Add(45 * time.Second))
+		if ctx.Err() != nil {
+			return nil
+		}
+		// The server sends protocol Ping frames every 20 seconds. Keep a generous
+		// timeout for suspended mobile tabs and slow IPv6 paths; a delayed page
+		// timer must not tear down an otherwise healthy video session.
+		_ = ws.SetReadDeadline(time.Now().Add(75 * time.Second))
 		var h [2]byte
 		if _, err := io.ReadFull(ws, h[:]); err != nil {
-			return
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return fmt.Errorf("75 秒内未收到浏览器 WebSocket 数据或 Pong，连接可能已休眠/中断：%w", err)
+			}
+			return fmt.Errorf("读取浏览器 WebSocket 帧失败：%w", err)
 		}
 		op := h[0] & 0x0f
 		fin := h[0]&0x80 != 0
@@ -1138,60 +1294,121 @@ func readWSMessages(ctx context.Context, ws net.Conn, st *stream, out *wsOutput)
 		if n == 126 {
 			var x [2]byte
 			if _, err := io.ReadFull(ws, x[:]); err != nil {
-				return
+				return fmt.Errorf("读取 WebSocket 扩展长度失败：%w", err)
 			}
 			n = uint64(binary.BigEndian.Uint16(x[:]))
 		} else if n == 127 {
 			var x [8]byte
 			if _, err := io.ReadFull(ws, x[:]); err != nil {
-				return
+				return fmt.Errorf("读取 WebSocket 扩展长度失败：%w", err)
 			}
 			n = binary.BigEndian.Uint64(x[:])
 		}
-		if n > 1<<20 || !masked || !fin {
-			return
+		if n > 1<<20 || !masked || !fin || h[0]&0x70 != 0 {
+			return fmt.Errorf("收到不合法的 WebSocket 帧（opcode=%d，length=%d，masked=%t，fin=%t）", op, n, masked, fin)
+		}
+		if op >= 8 && n > 125 {
+			return errors.New("WebSocket 控制帧长度超过 125 字节")
 		}
 		var mask [4]byte
 		if _, err := io.ReadFull(ws, mask[:]); err != nil {
-			return
+			return fmt.Errorf("读取 WebSocket mask 失败：%w", err)
 		}
 		p := make([]byte, int(n))
 		if _, err := io.ReadFull(ws, p); err != nil {
-			return
+			return fmt.Errorf("读取 WebSocket 消息体失败：%w", err)
 		}
 		for i := range p {
 			p[i] ^= mask[i%4]
 		}
-		if op == 8 {
-			return
-		}
-		if op == 9 {
-			_ = out.send(10, p)
+		switch op {
+		case 8: // close
+			_ = out.send(8, p)
+			return nil
+		case 9: // ping
+			if err := out.send(10, p); err != nil {
+				return fmt.Errorf("回复 WebSocket Pong 失败：%w", err)
+			}
 			continue
-		}
-		if op != 1 {
+		case 10: // pong
+			continue
+		case 1: // text
+		default:
 			continue
 		}
 		var cmd controlCommand
-		if json.Unmarshal(p, &cmd) != nil {
+		if err := json.Unmarshal(p, &cmd); err != nil {
+			if st.logs != nil {
+				st.logs.Log("warn", "control", "忽略无法解析的浏览器 WebSocket 文本命令：%v（payload=%d bytes）", err, len(p))
+			}
 			continue
 		}
 		if cmd.Type == "ping" {
 			continue
 		}
+		if cmd.Type == "diag" {
+			if st.logs != nil {
+				level := strings.ToLower(cmd.Level)
+				if level != "warn" && level != "error" {
+					level = "info"
+				}
+				message := strings.TrimSpace(cmd.Text)
+				if len(message) > 500 {
+					message = message[:500]
+				}
+				if message != "" {
+					st.logs.Log(level, "browser", "设备 %s：%s", st.serial, message)
+				}
+			}
+			continue
+		}
+		controlStarted := time.Now()
 		if err := handleADBControl(ctx, st, &cmd); err != nil {
 			if st.logs != nil {
 				st.logs.Log("error", "control", "设备 %s 控制指令失败（%s/%s）：%v", st.serial, cmd.Type, cmd.Action, err)
 			}
-			msg, _ := json.Marshal(map[string]string{"type": "error", "error": err.Error()})
+			msg, _ := json.Marshal(map[string]any{"type": "error", "seq": cmd.Seq, "commandType": cmd.Type, "action": cmd.Action, "error": err.Error()})
 			if out.send(1, msg) != nil {
-				return
+				return errors.New("向浏览器发送控制错误失败")
+			}
+			continue
+		}
+		controlDuration := time.Since(controlStarted)
+		if cmd.Type == "touch" {
+			st.touchWrites++
+			st.touchWriteTotal += controlDuration
+			if controlDuration > st.touchWriteMax {
+				st.touchWriteMax = controlDuration
+			}
+			if controlDuration > 80*time.Millisecond {
+				st.touchSlowWrites++
+				if st.logs != nil {
+					st.logs.Log("warn", "control", "设备 %s 触控写入偏慢：seq=%d action=%s 耗时=%s 坐标=(%d,%d)/%dx%d", st.serial, cmd.Seq, cmd.Action, controlDuration, cmd.X, cmd.Y, cmd.Width, cmd.Height)
+				}
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return
-		default:
+		// Acknowledgement means the command was parsed and written to the
+		// scrcpy control socket. It cannot guarantee Android accepted the input,
+		// but it cleanly separates browser/input-layer issues from device-side
+		// injection failures.
+		if cmd.Type == "touch" && cmd.Action == "move" {
+			st.touchMoves++
+			if st.touchLastReport.IsZero() || time.Since(st.touchLastReport) >= 5*time.Second {
+				if st.logs != nil {
+					avg := time.Duration(0)
+					if st.touchWrites > 0 {
+						avg = st.touchWriteTotal / time.Duration(st.touchWrites)
+					}
+					st.logs.Log("info", "control", "设备 %s 触控统计：总写入 %d 次、move %d 次、慢写入(>80ms) %d 次；平均写入 %s、最大 %s；最近 seq=%d", st.serial, st.touchWrites, st.touchMoves, st.touchSlowWrites, avg, st.touchWriteMax, cmd.Seq)
+				}
+				st.touchLastReport = time.Now()
+				st.touchWrites, st.touchSlowWrites, st.touchWriteTotal, st.touchWriteMax = 0, 0, 0, 0
+			}
+		} else {
+			msg, _ := json.Marshal(map[string]any{"type": "control-ack", "seq": cmd.Seq, "commandType": cmd.Type, "action": cmd.Action})
+			if out.send(1, msg) != nil {
+				return errors.New("向浏览器发送控制确认失败")
+			}
 		}
 	}
 }
@@ -1243,7 +1460,13 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 		default:
 			return errors.New("未知触摸动作")
 		}
-		return ctrl.Touch(action, x, y, screenW, screenH)
+		if err := ctrl.Touch(action, x, y, screenW, screenH); err != nil {
+			return err
+		}
+		if st.logs != nil && action != 2 {
+			st.logs.Log("info", "control", "触控消息已写入 scrcpy 控制通道：seq=%d action=%s，浏览器坐标=(%d,%d)/%dx%d，手机坐标=(%d,%d)/%dx%d，pointerId=-2（generic finger）", c.Seq, c.Action, c.X, c.Y, vw, vh, x, y, screenW, screenH)
+		}
+		return nil
 	case "key":
 		code, ok := androidKeyCode(c.Key)
 		if !ok {

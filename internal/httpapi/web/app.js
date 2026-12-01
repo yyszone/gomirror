@@ -2,15 +2,27 @@
   'use strict';
   const $ = (s, root = document) => root.querySelector(s);
   const $$ = (s, root = document) => [...root.querySelectorAll(s)];
-  const state = { devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, fpsAt: 0, fpsTimer: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false };
+  const CLIENT_BUILD_VERSION = '0.1.14';
+  const state = { devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, receivedFrames: 0, receivedBytes: 0, receivedKeys: 0, fpsAt: 0, fpsTimer: 0, videoFrameCallback: 0, lastClientDiag: 0, controlSeq: 0, lastControlAck: 0, serverVersion: '', lastWaitingDiag: 0, lastPlayingDiag: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false, pendingTouchMove: null, touchMoveRAF: 0, droppedTouchMoves: 0, lastMoveDropDiag: 0, reconnectTimer: 0, reconnectAttempts: 0, manualStop: true };
   const canvas = $('#screen-canvas');
   const video = $('#screen-video');
-  const surfaces = [canvas, video];
-  video.addEventListener('click', () => { if (state.msePlayer) video.play().catch(() => {}); });
+  const inputLayer = $('#screen-input-layer');
+  const screenWrap = $('#screen-wrap');
+  function updateScreenAspect(width, height) {
+    const w = Number(width), h = Number(height);
+    if (w > 0 && h > 0) screenWrap.style.setProperty('--screen-ratio', String(w / h));
+  }
+  video.controls = false;
+  video.addEventListener('click', () => { if (state.msePlayer && video.paused) video.play().catch(() => {}); });
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
   function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
   function toast(message, type = '') { const el = document.createElement('div'); el.className = `toast ${type}`; el.textContent = message; $('#toast-root').append(el); setTimeout(() => el.remove(), 3600); }
+  function sendClientDiag(level, message) {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try { ws.send(JSON.stringify({type:'diag', level, text:String(message).slice(0,500)})); return true; } catch { return false; }
+  }
   async function api(path, options = {}) {
     const res = await fetch(path, { credentials: 'same-origin', ...options, headers: { ...(options.body instanceof FormData ? {} : {'Content-Type':'application/json'}), ...(options.headers || {}) } });
     const ct = res.headers.get('content-type') || '';
@@ -29,6 +41,7 @@
   async function checkAuth() { try { const r = await fetch('/api/auth', {credentials:'same-origin'}); const j = await r.json(); if (j.authenticated) showApp(); else showLogin(); } catch { showLogin('无法连接 gomirror 服务。'); } }
   $('#login-form').addEventListener('submit', async e => { e.preventDefault(); const btn = $('button', e.currentTarget); btn.disabled = true; try { await api('/api/login', { method:'POST', body:JSON.stringify({token:$('#token').value}) }); $('#token').value=''; showApp(); } catch(err) { $('#login-error').textContent = err.message; } finally { btn.disabled=false; } });
   $('#logout').addEventListener('click', async () => { try { await api('/api/logout',{method:'POST'}); } catch {} showLogin('已退出登录。'); });
+  $('#logout-mobile')?.addEventListener('click', async () => { try { await api('/api/logout',{method:'POST'}); } catch {} showLogin('已退出登录。'); });
 
   function showModal(id) { const el = document.getElementById(id); if (el) el.classList.remove('hidden'); }
   function hideModal(id) { const el = document.getElementById(id); if (el) el.classList.add('hidden'); }
@@ -175,21 +188,59 @@
 
   async function openDevice(serial) {
     if (state.ws) stopStream(false);
+    clearTimeout(state.reconnectTimer); state.reconnectTimer=0; state.reconnectAttempts=0; state.manualStop=false;
     state.serial = serial; state.streamStarted=false; state.info=null; state.filePath='/sdcard'; state.rotation=0; state.screenWidth=0; state.screenHeight=0;
     const dev = state.devices.find(d => d.serial === serial);
     $('#device-title').textContent = dev?.model || serial;
     $('#device-meta').textContent = [dev?.ip || serial, dev?.android ? `Android ${dev.android}` : '', dev?.resolution || ''].filter(Boolean).join(' · ');
     $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='正在启动 scrcpy 视频服务'; $('#screen-placeholder small').textContent='首次使用会自动下载并校验官方 scrcpy-server v5.0.1';
-    canvas.style.display='none'; $('#stream-state').innerHTML='<i class="status-dot amber"></i>正在连接';
+    canvas.style.display='none'; video.style.display='none'; inputLayer.style.display='none'; $('#stream-state').innerHTML='<i class="status-dot amber"></i>正在连接';
     setPage('control');
     connectStream(serial);
     loadFiles();
   }
   function closeDevice() { stopStream(true); state.serial=''; setPage('devices'); loadDevices(); }
 
+  function scheduleStreamReconnect(serial, closeEvent) {
+    if (state.manualStop || state.serial !== serial || !$('#control-page').classList.contains('active-page')) return;
+    const retryable = closeEvent && [1001, 1006, 1011].includes(closeEvent.code);
+    if (!retryable || state.streamError) return;
+    if (state.reconnectAttempts >= 5) {
+      $('#stream-state').innerHTML='<i class="status-dot red"></i>网络重连失败';
+      $('#screen-placeholder').classList.remove('hidden');
+      $('#screen-placeholder b').textContent='视频连接已中断';
+      $('#screen-placeholder small').textContent='已自动重试 5 次仍未恢复，请检查公网 IPv6 路由、防火墙或服务端日志，然后点击重新连接。';
+      return;
+    }
+    const delay = Math.min(15000, 1000 * (2 ** state.reconnectAttempts));
+    state.reconnectAttempts++;
+    $('#stream-state').innerHTML=`<i class="status-dot amber"></i>${Math.ceil(delay/1000)} 秒后自动重连`;
+    $('#screen-placeholder').classList.remove('hidden');
+    $('#screen-placeholder b').textContent='网络连接中断，正在恢复投屏';
+    $('#screen-placeholder small').textContent=`第 ${state.reconnectAttempts}/5 次重连；旧画面已清除，避免误以为仍在实时更新。`;
+    state.reconnectTimer=setTimeout(()=>{
+      state.reconnectTimer=0;
+      if (!state.manualStop && state.serial===serial) connectStream(serial);
+    },delay);
+  }
+
   function connectStream(serial) {
+    if (state.manualStop || state.serial !== serial) return;
+    state.streamError='';
+    if (!state.serverVersion || state.serverVersion !== CLIENT_BUILD_VERSION) {
+      const found=state.serverVersion || '未知';
+      const message=`前端与服务端版本不一致（前端 ${CLIENT_BUILD_VERSION} / 服务端 ${found}）。请停止旧 gomirror 进程，替换并启动新版可执行文件；不要只覆盖网页资源。为避免旧协议造成静态画面或触控失效，已阻止启动投屏。`;
+      state.streamError=message;
+      $('#screen-placeholder').classList.remove('hidden');
+      $('#screen-placeholder b').textContent='程序版本不一致，已阻止投屏';
+      $('#screen-placeholder small').textContent=message;
+      $('#stream-state').innerHTML='<i class="status-dot red"></i>版本不一致';
+      toast(message,'error');
+      sendClientDiag('error',message);
+      return;
+    }
     const hasWebCodecs = !!(window.isSecureContext && 'VideoDecoder' in window && 'EncodedVideoChunk' in window);
-    const MediaSourceAPI = window.MediaSource || window.WebKitMediaSource || window.ManagedMediaSource;
+    const MediaSourceAPI = window.ManagedMediaSource || window.MediaSource || window.WebKitMediaSource;
     const hasMSE = !!(MediaSourceAPI && typeof MediaSourceAPI.isTypeSupported === 'function');
     state.decodeMode = hasWebCodecs ? 'webcodecs' : 'mse';
     if (!hasWebCodecs && (!hasMSE || !window.GomirrorMSEPlayer)) {
@@ -197,21 +248,81 @@
       $('#screen-placeholder small').textContent=`此浏览器既没有安全上下文 WebCodecs，也没有 MSE 原生 H.264 播放能力。请使用新版 Chrome、Edge、Firefox 或 Safari；公网访问优先配置 HTTPS。当前地址：${location.protocol}//${location.host}`;
       return;
     }
+    $('#screen-placeholder').classList.remove('hidden');
     $('#screen-placeholder b').textContent = hasWebCodecs ? '正在启动低延迟解码' : '正在启动兼容播放模式';
     $('#screen-placeholder small').textContent = hasWebCodecs ? 'WebCodecs 硬件/软件解码' : '浏览器原生 H.264 解码（兼容 HTTP / IPv6 访问）';
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws/stream?serial=${encodeURIComponent(serial)}`);
+    const ws = new WebSocket(`${proto}//${location.host}/ws/stream?serial=${encodeURIComponent(serial)}&mode=${encodeURIComponent(state.decodeMode)}`);
     ws.binaryType='arraybuffer'; state.ws=ws;
-    ws.onopen=()=>{ $('#stream-state').innerHTML='<i class="status-dot amber"></i>已连接，等待视频'; clearInterval(state.heartbeat); state.heartbeat=setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping'}));},20000); };
-    ws.onmessage=e=>{ if(e.data instanceof ArrayBuffer) processVideoPacket(new Uint8Array(e.data)); else if(typeof e.data==='string'){try{const m=JSON.parse(e.data);if(m.error){state.streamError=m.error;$('#screen-placeholder').classList.remove('hidden');$('#screen-placeholder b').textContent='投屏启动失败';$('#screen-placeholder small').textContent=m.error;toast(m.error,'error');if(!$('#logs-modal').classList.contains('hidden'))loadLogs();}if(m.type==='clipboard'){ $('#device-text').value=m.text||''; toast('已读取手机剪贴板','success'); }if(m.type==='clipboard-ack')toast('剪贴板已同步到手机','success');}catch{}} };
-    ws.onerror=()=>{ $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='视频连接异常'; $('#screen-placeholder small').textContent='WebSocket 连接中断。查看右上角“运行日志”获取 ADB 与 scrcpy-server 的完整错误。'; };
-    ws.onclose=e=>{ clearInterval(state.heartbeat); if(state.ws===ws){ state.ws=null; closeDecoder(); if(state.serial){ $('#stream-state').innerHTML='<i class="status-dot red"></i>投屏已断开'; const detail=state.streamError||e.reason; if(detail) { $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='投屏启动失败'; $('#screen-placeholder small').textContent=detail; if(!state.streamError)toast(detail,'error'); } if(!$('#logs-modal').classList.contains('hidden'))loadLogs(); }} };
-    state.fpsFrames=0; state.fpsAt=performance.now(); clearInterval(state.fpsTimer); state.fpsTimer=setInterval(()=>{const now=performance.now();const secs=(now-state.fpsAt)/1000;const fps=secs>0?Math.round(state.fpsFrames/secs):0;$('#screen-fps').textContent=`${fps} FPS`;state.fpsFrames=0;state.fpsAt=now;},1000);
+    let stableTimer=0;
+    ws.onopen=()=>{
+      if(state.ws!==ws)return;
+      $('#stream-state').innerHTML='<i class="status-dot amber"></i>已连接，等待视频';
+      sendClientDiag('info', `前端资源版本=${CLIENT_BUILD_VERSION}；浏览器 WebSocket 已连接；协议=${location.protocol}；解码模式=${state.decodeMode}；安全上下文=${window.isSecureContext}; UA=${navigator.userAgent.slice(0,180)}`);
+      clearInterval(state.heartbeat);
+      clearTimeout(stableTimer);
+      stableTimer=setTimeout(()=>{if(state.ws===ws)state.reconnectAttempts=0;},30000);
+      // Application heartbeat is retained as a fallback. The server also
+      // sends protocol-level Ping frames, which are handled below the page JS.
+      state.heartbeat=setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping'}));},15000);
+    };
+    ws.onmessage=e=>{
+      if(state.ws!==ws)return;
+      if(e.data instanceof ArrayBuffer){processVideoPacket(new Uint8Array(e.data));}
+      else if(typeof e.data==='string'){
+        try{
+          const m=JSON.parse(e.data);
+          if(m.type==='control-ack'){
+            state.lastControlAck=Date.now();
+            if(m.commandType==='touch' && (m.action==='down'||m.action==='up')) sendClientDiag('info', `触控确认已从服务端返回：${m.action} seq=${m.seq}`);
+          } else if(m.type==='error' && m.commandType){
+            toast(`控制指令失败：${m.error}`,'error');
+            sendClientDiag('error', `服务端拒绝控制命令 ${m.commandType}/${m.action} seq=${m.seq}：${m.error}`);
+          } else if(m.error){
+            state.streamError=m.error;$('#screen-placeholder').classList.remove('hidden');$('#screen-placeholder b').textContent='投屏连接失败';$('#screen-placeholder small').textContent=m.error;toast(m.error,'error');if(!$('#logs-modal').classList.contains('hidden'))loadLogs();
+          }
+          if(m.type==='clipboard'){ $('#device-text').value=m.text||''; toast('已读取手机剪贴板','success'); }
+          if(m.type==='clipboard-ack')toast('剪贴板已同步到手机','success');
+        }catch{}
+      }
+    };
+    ws.onerror=()=>{
+      if(state.ws!==ws)return;
+      $('#screen-placeholder').classList.remove('hidden');
+      $('#screen-placeholder b').textContent='视频连接异常';
+      $('#screen-placeholder small').textContent='WebSocket 网络连接异常，正在等待关闭事件并尝试恢复。';
+    };
+    ws.onclose=e=>{
+      clearInterval(state.heartbeat);clearTimeout(stableTimer);
+      if(state.ws!==ws)return;
+      sendClientDiag('warn', `浏览器 WebSocket 关闭：code=${e.code} reason=${e.reason||'(空)'} clean=${e.wasClean}`);
+      state.ws=null;
+      state.streamStarted=false;
+      closeDecoder();
+      canvas.style.display='none';video.style.display='none';inputLayer.style.display='none';
+      $('#screen-fps').textContent='0 FPS';
+      if(state.serial){
+        $('#screen-placeholder').classList.remove('hidden');
+        $('#stream-state').innerHTML='<i class="status-dot red"></i>投屏连接已断开';
+        if(state.streamError){
+          $('#screen-placeholder b').textContent='投屏连接失败';
+          $('#screen-placeholder small').textContent=state.streamError;
+        } else {
+          $('#screen-placeholder b').textContent='视频连接已断开';
+          $('#screen-placeholder small').textContent=`WebSocket 状态码 ${e.code||'未知'}。正在判断是否可以自动恢复。`;
+        }
+        if(!$('#logs-modal').classList.contains('hidden'))loadLogs();
+        scheduleStreamReconnect(serial,e);
+      }
+    };
+    state.fpsFrames=0; state.receivedFrames=0; state.receivedBytes=0; state.receivedKeys=0; state.fpsAt=performance.now(); clearInterval(state.fpsTimer);
+    state.fpsTimer=setInterval(()=>{const now=performance.now();const secs=(now-state.fpsAt)/1000;const rendered=secs>0?Math.round(state.fpsFrames/secs):0;const received=secs>0?Math.round(state.receivedFrames/secs):0;$('#screen-fps').textContent=state.decodeMode==='mse'?`${rendered} 显示 / ${received} 收到 FPS`:`${rendered} FPS`;state.fpsFrames=0;state.receivedFrames=0;state.fpsAt=now;},1000);
   }
-
   function closeDecoder() {
     try { state.decoder?.close(); } catch {}
-    state.decoder=null; state.decoderCodec=''; state.waitingKey=false;
+    state.decoder=null; state.decoderCodec=''; state.waitingKey=false; state.pointer=null; inputLayer.style.display='none'; canvas.style.display='none';
+    if(state.videoFrameCallback && video.cancelVideoFrameCallback){try{video.cancelVideoFrameCallback(state.videoFrameCallback);}catch{}}
+    state.videoFrameCallback=0;
     if(state.msePlayer){try{state.msePlayer.destroy();}catch{}state.msePlayer=null;}
     if(state.pendingFrame){state.pendingFrame.close();state.pendingFrame=null;}
     video.style.display='none';
@@ -281,11 +392,25 @@
       const latest=state.pendingFrame;state.pendingFrame=null;
       if(!latest)return;
       try {
-        if(canvas.width!==latest.displayWidth||canvas.height!==latest.displayHeight){canvas.width=latest.displayWidth;canvas.height=latest.displayHeight;$('#screen-resolution').textContent=`${latest.displayWidth} × ${latest.displayHeight}`;}
+        if(canvas.width!==latest.displayWidth||canvas.height!==latest.displayHeight){canvas.width=latest.displayWidth;canvas.height=latest.displayHeight;$('#screen-resolution').textContent=`${latest.displayWidth} × ${latest.displayHeight}`;updateScreenAspect(latest.displayWidth,latest.displayHeight);}
         ctx.drawImage(latest,0,0,canvas.width,canvas.height);state.fpsFrames++;
-        $('#screen-placeholder').classList.add('hidden');canvas.style.display='block';$('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中';
+        $('#screen-placeholder').classList.add('hidden');canvas.style.display='block';inputLayer.style.display='block';$('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中';
       } finally { latest.close(); }
     });
+  }
+  function startMSEFrameMetrics(player) {
+    if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return false;
+    const onFrame = now => {
+      if (state.msePlayer !== player) return;
+      state.fpsFrames++;
+      if (now - state.lastClientDiag > 5000) {
+        state.lastClientDiag = now;
+        sendClientDiag('info', `MSE 播放诊断：${JSON.stringify(player.stats())}; 已解码显示帧在最近统计周期持续回调`);
+      }
+      state.videoFrameCallback = video.requestVideoFrameCallback(onFrame);
+    };
+    state.videoFrameCallback = video.requestVideoFrameCallback(onFrame);
+    return true;
   }
   async function configureDecoder(cfg) {
     closeDecoder();
@@ -295,7 +420,7 @@
         if(!support.supported)throw new Error(`WebCodecs 不支持 ${cfg.codec}`);
         const decoder=new VideoDecoder({
           output(frame){ scheduleFrame(frame); },
-          error(err){toast(`WebCodecs 解码错误：${err.message}`,'error');}
+          error(err){sendClientDiag('error',`WebCodecs 解码器错误：${err.message}`);toast(`WebCodecs 解码错误：${err.message}`,'error');}
         });
         decoder.configure(support.config);state.decoder=decoder;state.decoderCodec=cfg.codec;state.waitingKey=true;
         $('#screen-placeholder small').textContent='WebCodecs 低延迟解码';
@@ -310,9 +435,14 @@
     }
     const player=new window.GomirrorMSEPlayer.H264MSEPlayer(video,{
       fps:60,
-      maxQueue:12,
-      onFrame(){state.fpsFrames++;},
-      onStatus(message){$('#screen-placeholder small').textContent=message;},
+      maxQueue:10,
+      batchSize:2,
+      batchDelayMs:45,
+      onFrame(){state.receivedFrames++;},
+      onStatus(message){$('#screen-placeholder small').textContent=message;sendClientDiag('warn', `MSE 状态：${message}`);},
+      onStats(stats){
+        if(performance.now()-state.lastClientDiag>5000){state.lastClientDiag=performance.now();sendClientDiag('info', `MSE SourceBuffer 统计：${JSON.stringify({...stats,receivedFrames:state.receivedFrames,receivedBytes:state.receivedBytes,receivedKeys:state.receivedKeys})}`);}
+      },
       onError(error){
         state.streamError=error.message;
         $('#screen-placeholder').classList.remove('hidden');
@@ -323,13 +453,25 @@
     });
     player.configure(cfg,state.screenWidth,state.screenHeight);
     state.msePlayer=player;state.decoderCodec=cfg.codec;state.waitingKey=true;
-    canvas.style.display='none';video.style.display='block';
+    canvas.style.display='none';video.style.display='block';inputLayer.style.display='block';
     $('#screen-placeholder small').textContent='MSE 原生 H.264 解码（适合 HTTP / IPv6 访问）';
+    const hasFrameCallback=startMSEFrameMetrics(player);
+    sendClientDiag('info', `MSE 播放器已创建：codec=${cfg.codec} size=${state.screenWidth}x${state.screenHeight} requestVideoFrameCallback=${hasFrameCallback}`);
+    if(!hasFrameCallback) sendClientDiag('warn', '此浏览器不支持 requestVideoFrameCallback；FPS 统计将退化为收到帧数，需结合视频元素 readyState 判断实际播放。');
     video.onplaying=()=>{
+      state.streamStarted=true;
       $('#screen-placeholder').classList.add('hidden');
       $('#stream-state').innerHTML='<i class="status-dot green"></i>实时投屏中 · 兼容模式';
+      const now=performance.now();
+      if(now-state.lastPlayingDiag>5000){state.lastPlayingDiag=now;sendClientDiag('info', `HTMLVideoElement 恢复播放：readyState=${video.readyState} currentTime=${video.currentTime.toFixed(3)} paused=${video.paused}`);}
     };
-    video.play().catch(()=>{});
+    video.onwaiting=()=>{
+      if(state.msePlayer)state.msePlayer.waitingForData=true;
+      const now=performance.now();
+      if(now-state.lastWaitingDiag>2000){state.lastWaitingDiag=now;sendClientDiag('warn', `HTMLVideoElement 等待新媒体数据：readyState=${video.readyState} currentTime=${video.currentTime.toFixed(3)} stats=${state.msePlayer?JSON.stringify(state.msePlayer.stats()):'no-player'}`);}
+    };
+    video.onstalled=()=>{const now=performance.now();if(now-state.lastWaitingDiag>2000){state.lastWaitingDiag=now;sendClientDiag('warn', `HTMLVideoElement stalled：readyState=${video.readyState} networkState=${video.networkState} currentTime=${video.currentTime.toFixed(3)}`);}};
+    video.play().catch(()=>{ $('#screen-placeholder small').textContent='兼容播放器已就绪，点按屏幕即可开始播放；触控由独立控制层接收'; });
   }
   async function processVideoPacket(packet) {
     if(packet.length<13)return;
@@ -338,12 +480,14 @@
     const timestamp=dv.getUint32(1,false)*4294967296+dv.getUint32(5,false);const size=dv.getUint32(9,false);
     if(size===0||size>packet.length-13)return;
     const payload=packet.subarray(13,13+size);
-    if(session){const sd=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);state.screenWidth=sd.getUint32(0,false);state.screenHeight=sd.getUint32(4,false);$('#screen-resolution').textContent=`${state.screenWidth} × ${state.screenHeight}`;return;}
+    if(session){const sd=new DataView(payload.buffer,payload.byteOffset,payload.byteLength);state.screenWidth=sd.getUint32(0,false);state.screenHeight=sd.getUint32(4,false);updateScreenAspect(state.screenWidth,state.screenHeight);$('#screen-resolution').textContent=`${state.screenWidth} × ${state.screenHeight}`;if(state.msePlayer||state.decoder)inputLayer.style.display='block';return;}
     if(config){
-      try { const cfg=buildAvcC(payload);if(!cfg){toast('无法解析 H.264 SPS/PPS 配置包','error');return;}await configureDecoder(cfg); }
+      try { const cfg=buildAvcC(payload);if(!cfg){sendClientDiag('error',`收到 H.264 配置包但解析 SPS/PPS 失败：${payload.byteLength} bytes`);toast('无法解析 H.264 SPS/PPS 配置包','error');return;}sendClientDiag('info',`收到 H.264 配置：codec=${cfg.codec} configBytes=${payload.byteLength}`);await configureDecoder(cfg); }
       catch(e){state.streamError=e.message;$('#screen-placeholder').classList.remove('hidden');$('#screen-placeholder b').textContent='浏览器无法播放此视频';$('#screen-placeholder small').textContent=e.message;toast(e.message,'error');}
       return;
     }
+    state.receivedBytes += payload.byteLength;
+    if(key)state.receivedKeys++;
     if(state.msePlayer){state.msePlayer.feed(payload,timestamp,key);return;}
     if(!state.decoder||state.decoder.state!=='configured')return;
     if(state.waitingKey&&!key)return;
@@ -353,11 +497,37 @@
     // rather than feeding the decoder a broken reference chain.
     if(state.decoder.decodeQueueSize>3){state.waitingKey=true;return;}
     try { state.decoder.decode(new EncodedVideoChunk({type:key?'key':'delta',timestamp:Number.isFinite(timestamp)?timestamp:0,data:toAVCC(payload)})); }
-    catch(e){ if(key)state.waitingKey=false; else state.waitingKey=true; }
+    catch(e){ state.waitingKey=true; sendClientDiag('error',`WebCodecs 收到视频帧解码失败：key=${key} bytes=${payload.byteLength} pts=${timestamp}；${e.message}`); }
   }
-  function stopStream(clearSerial=true) { clearInterval(state.heartbeat); if(state.ws){const w=state.ws;state.ws=null;try{w.close(1000,'user closed');}catch{}}closeDecoder();clearInterval(state.fpsTimer);$('#screen-placeholder').classList.remove('hidden');canvas.style.display='none';video.style.display='none';video.onplaying=null;if(clearSerial)state.serial=''; }
 
-  function sendControl(command) { if(!state.ws || state.ws.readyState!==WebSocket.OPEN){toast('控制通道尚未连接','error');return false;} state.ws.send(JSON.stringify(command));return true; }
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='visible' && state.msePlayer){
+      const player=state.msePlayer;
+      const stats=player.stats();
+      if(video.paused || stats.bufferAhead>0.10){
+        video.play().then(()=>sendClientDiag('info',`页面恢复前台，MSE 播放已恢复：${JSON.stringify(player.stats())}`)).catch(err=>sendClientDiag('warn',`页面恢复前台但自动播放失败：${err.message}`));
+      }
+    }
+  });
+  window.addEventListener('pageshow',()=>{if(state.msePlayer && video.paused)video.play().catch(()=>{});});
+
+  function stopStream(clearSerial=true) { state.manualStop=true; clearTimeout(state.reconnectTimer); state.reconnectTimer=0; inputLayer.style.display='none'; state.streamStarted=false; state.pointer=null; state.pendingTouchMove=null; if(state.touchMoveRAF){cancelAnimationFrame(state.touchMoveRAF);state.touchMoveRAF=0;} clearInterval(state.heartbeat); if(state.ws){const w=state.ws;state.ws=null;try{w.close(1000,'user closed');}catch{}}closeDecoder();clearInterval(state.fpsTimer);$('#screen-placeholder').classList.remove('hidden');canvas.style.display='none';video.style.display='none';video.onplaying=null;if(clearSerial)state.serial=''; }
+
+  function sendControl(command) {
+    if(!state.ws || state.ws.readyState!==WebSocket.OPEN){toast('控制通道尚未连接','error');sendClientDiag('error','尝试发送控制命令时 WebSocket 未连接');return false;}
+    // Do not let a burst of high-frequency pointermove JSON messages build up
+    // behind a slow mobile/WAN uplink. Down/up/key commands are never dropped.
+    if(command.type==='touch' && command.action==='move' && state.ws.bufferedAmount>64*1024){
+      state.droppedTouchMoves++;
+      const now=performance.now();
+      if(now-state.lastMoveDropDiag>5000){state.lastMoveDropDiag=now;sendClientDiag('warn',`触控移动消息因 WebSocket 待发送队列过长而合并/跳过：累计 ${state.droppedTouchMoves} 条，bufferedAmount=${state.ws.bufferedAmount}`);}
+      return false;
+    }
+    const seq=++state.controlSeq;
+    const packet={...command,seq};
+    try{state.ws.send(JSON.stringify(packet));return true;}
+    catch(error){sendClientDiag('error',`浏览器发送控制消息失败 seq=${seq}：${error.message}`);toast(`发送控制消息失败：${error.message}`,'error');return false;}
+  }
   async function control(action, extra={}) {
     if(!state.serial)return;
     const quick=['home','back','recent','power','volume_up','volume_down','wake','sleep'];
@@ -380,51 +550,108 @@
   $('#show-touches').addEventListener('click',e=>{const enabled=e.currentTarget.dataset.enabled!=='1';e.currentTarget.dataset.enabled=enabled?'1':'0';e.currentTarget.textContent=enabled?'隐藏触点':'显示触点';control('show_touches',{enabled});});
   $('#stay-awake').addEventListener('click',e=>{const enabled=e.currentTarget.dataset.enabled!=='1';e.currentTarget.dataset.enabled=enabled?'1':'0';e.currentTarget.textContent=enabled?'取消保持亮屏':'保持亮屏';control('stay_awake',{enabled});});
 
-  function canvasPoint(e){const surface=e.currentTarget||canvas;const r=surface.getBoundingClientRect();const w=state.screenWidth||canvas.width||video.videoWidth||1;const h=state.screenHeight||canvas.height||video.videoHeight||1;return {x:Math.max(0,Math.min(w-1,Math.round((e.clientX-r.left)/Math.max(1,r.width)*w))),y:Math.max(0,Math.min(h-1,Math.round((e.clientY-r.top)/Math.max(1,r.height)*h))),width:w,height:h};}
-  surfaces.forEach(surface=>{
-    surface.addEventListener('pointerdown',e=>{
-      if(!(state.screenWidth||canvas.width||video.videoWidth)||!state.ws||state.ws.readyState!==WebSocket.OPEN)return;
-      if(surface===canvas)canvas.focus();
-      try{surface.setPointerCapture(e.pointerId);}catch{}
-      if(e.button===2){sendControl({type:'button',action:'back'});e.preventDefault();return;}
-      if(e.button===1){sendControl({type:'button',action:'home'});e.preventDefault();return;}
-      const p=canvasPoint(e);
-      if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:e.pointerId,surface};
-      e.preventDefault();
-    });
-    surface.addEventListener('pointermove',e=>{
-      if(!state.pointer||state.pointer.id!==e.pointerId)return;
-      const samples=e.getCoalescedEvents?e.getCoalescedEvents():[e];
-      const sample=samples[samples.length-1]||e;
-      const p=canvasPoint(sample);
-      if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)<1)return;
-      if(sendControl({type:'touch',action:'move',...p}))state.pointer={...p,id:e.pointerId,surface};
-      e.preventDefault();
-    });
-    surface.addEventListener('pointerup',e=>finishPointer(e,'up'));
-    surface.addEventListener('pointercancel',e=>finishPointer(e,'cancel'));
-    surface.addEventListener('lostpointercapture',e=>{if(state.pointer&&state.pointer.id===e.pointerId){sendControl({type:'touch',action:'cancel',...state.pointer});state.pointer=null;}});
-    surface.addEventListener('contextmenu',e=>e.preventDefault());
-    surface.addEventListener('wheel',e=>{e.preventDefault();const p=canvasPoint(e);sendControl({type:'scroll',...p,hScroll:e.deltaX/120,vScroll:e.deltaY/120});},{passive:false});
-  });
-  function finishPointer(e,action='up'){
-    if(!state.pointer||state.pointer.id!==e.pointerId)return;
+  // The MSE path displays a native <video>. On some mobile browsers the
+  // video compositor consumes touch gestures before page listeners see them.
+  // Keep a transparent layer above both renderers and map against the actual
+  // visible video/canvas rectangle, not the whole black letterboxed container.
+  function activeSurface(){return state.decodeMode==='mse'?video:canvas;}
+  function canvasPoint(e, allowOutside=false){
+    const surface=activeSurface();
+    const r=surface.getBoundingClientRect();
+    const w=state.screenWidth||(state.decodeMode==='mse'?video.videoWidth:canvas.width)||1;
+    const h=state.screenHeight||(state.decodeMode==='mse'?video.videoHeight:canvas.height)||1;
+    if(!r.width||!r.height)return null;
+    const inside=e.clientX>=r.left&&e.clientX<=r.right&&e.clientY>=r.top&&e.clientY<=r.bottom;
+    if(!inside&&!allowOutside)return null;
+    const px=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+    const py=Math.max(0,Math.min(1,(e.clientY-r.top)/r.height));
+    return {x:Math.max(0,Math.min(w-1,Math.round(px*w))),y:Math.max(0,Math.min(h-1,Math.round(py*h))),width:w,height:h};
+  }
+  function startRemoteTouch(e){
+    if(!state.ws||state.ws.readyState!==WebSocket.OPEN||state.pointer)return;
     const p=canvasPoint(e);
-    sendControl({type:'touch',action,...p});
-    const surface=state.pointer.surface;
-    state.pointer=null;
-    try{if(surface?.hasPointerCapture(e.pointerId))surface.releasePointerCapture(e.pointerId);}catch{}
+    if(!p)return; // Ignore the black letterbox outside the phone image.
+    if(state.msePlayer&&video.paused)video.play().catch(()=>{});
+    try{inputLayer.setPointerCapture(e.pointerId);}catch{}
+    if(e.button===2){sendControl({type:'button',action:'back'});e.preventDefault();return;}
+    if(e.button===1){sendControl({type:'button',action:'home'});e.preventDefault();return;}
+    sendClientDiag('info',`触控层收到 pointerdown：pointerType=${e.pointerType} id=${e.pointerId} point=${p.x},${p.y} size=${p.width}x${p.height} rect=${Math.round(inputLayer.getBoundingClientRect().width)}x${Math.round(inputLayer.getBoundingClientRect().height)} videoRect=${JSON.stringify((()=>{const r=activeSurface().getBoundingClientRect();return {left:Math.round(r.left),top:Math.round(r.top),width:Math.round(r.width),height:Math.round(r.height)}})())}`);
+    if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:e.pointerId};
     e.preventDefault();
   }
-  // Older mobile browsers without Pointer Events still receive touch control.
+  function flushRemoteTouchMove(){
+    state.touchMoveRAF=0;
+    const pending=state.pendingTouchMove;state.pendingTouchMove=null;
+    if(!pending||!state.pointer||state.pointer.id!==pending.id)return;
+    const p=pending.point;
+    if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)<1)return;
+    if(sendControl({type:'touch',action:'move',...p}))state.pointer={...p,id:pending.id};
+  }
+  function queueRemoteTouchMove(id,point){
+    state.pendingTouchMove={id,point};
+    if(!state.touchMoveRAF)state.touchMoveRAF=requestAnimationFrame(flushRemoteTouchMove);
+  }
+  function moveRemoteTouch(e){
+    if(!state.pointer||state.pointer.id!==e.pointerId)return;
+    const samples=e.getCoalescedEvents?e.getCoalescedEvents():[e];
+    const sample=samples[samples.length-1]||e;
+    const p=canvasPoint(sample,true);
+    if(!p)return;
+    queueRemoteTouchMove(e.pointerId,p);
+    e.preventDefault();
+  }
+  function finishRemoteTouch(e,action='up'){
+    if(!state.pointer||state.pointer.id!==e.pointerId)return;
+    if(state.touchMoveRAF){cancelAnimationFrame(state.touchMoveRAF);state.touchMoveRAF=0;}
+    flushRemoteTouchMove();
+    const p=canvasPoint(e,true)||state.pointer;
+    sendControl({type:'touch',action,...p});
+    sendClientDiag('info',`触控层发送 pointer${action}：id=${e.pointerId} point=${p.x},${p.y} size=${p.width}x${p.height}`);
+    state.pointer=null;state.pendingTouchMove=null;
+    try{if(inputLayer.hasPointerCapture(e.pointerId))inputLayer.releasePointerCapture(e.pointerId);}catch{}
+    e.preventDefault();
+  }
+  inputLayer.addEventListener('pointerdown',startRemoteTouch);
+  inputLayer.addEventListener('pointermove',moveRemoteTouch);
+  inputLayer.addEventListener('pointerup',e=>finishRemoteTouch(e,'up'));
+  inputLayer.addEventListener('pointercancel',e=>finishRemoteTouch(e,'cancel'));
+  inputLayer.addEventListener('lostpointercapture',e=>{
+    if(state.pointer&&state.pointer.id===e.pointerId){if(state.touchMoveRAF){cancelAnimationFrame(state.touchMoveRAF);state.touchMoveRAF=0;}state.pendingTouchMove=null;sendControl({type:'touch',action:'cancel',...state.pointer});state.pointer=null;}
+  });
+  inputLayer.addEventListener('contextmenu',e=>e.preventDefault());
+  inputLayer.addEventListener('wheel',e=>{
+    e.preventDefault();
+    const p=canvasPoint(e);
+    if(p)sendControl({type:'scroll',...p,hScroll:e.deltaX/120,vScroll:e.deltaY/120});
+  },{passive:false});
+  // Keep a touch-event fallback for legacy browsers without Pointer Events.
   if(!('PointerEvent' in window)){
     let touchId=null;
-    surfaces.forEach(surface=>{
-      surface.addEventListener('touchstart',e=>{if(touchId!==null||!state.ws)return;const t=e.changedTouches[0];if(!t)return;touchId=t.identifier;const p=canvasPoint({clientX:t.clientX,clientY:t.clientY,currentTarget:surface});if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:touchId,surface};e.preventDefault();},{passive:false});
-      surface.addEventListener('touchmove',e=>{if(touchId===null||!state.pointer)return;const t=[...e.changedTouches].find(x=>x.identifier===touchId);if(!t)return;const p=canvasPoint({clientX:t.clientX,clientY:t.clientY,currentTarget:surface});if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)>0){sendControl({type:'touch',action:'move',...p});state.pointer={...p,id:touchId,surface};}e.preventDefault();},{passive:false});
-      const end=e=>{if(touchId===null||!state.pointer)return;const t=[...e.changedTouches].find(x=>x.identifier===touchId);if(!t)return;const p=canvasPoint({clientX:t.clientX,clientY:t.clientY,currentTarget:surface});sendControl({type:'touch',action:'up',...p});state.pointer=null;touchId=null;e.preventDefault();};
-      surface.addEventListener('touchend',end,{passive:false});surface.addEventListener('touchcancel',end,{passive:false});
-    });
+    inputLayer.addEventListener('touchstart',e=>{
+      if(touchId!==null||!state.ws||state.ws.readyState!==WebSocket.OPEN)return;
+      const t=e.changedTouches[0];if(!t)return;
+      const p=canvasPoint({clientX:t.clientX,clientY:t.clientY});if(!p)return;
+      touchId=t.identifier;
+      if(state.msePlayer&&video.paused)video.play().catch(()=>{});
+      if(sendControl({type:'touch',action:'down',...p}))state.pointer={...p,id:touchId};
+      e.preventDefault();
+    },{passive:false});
+    inputLayer.addEventListener('touchmove',e=>{
+      if(touchId===null||!state.pointer)return;
+      const t=[...e.changedTouches].find(x=>x.identifier===touchId);if(!t)return;
+      const p=canvasPoint({clientX:t.clientX,clientY:t.clientY},true);if(!p)return;
+      if(Math.abs(p.x-state.pointer.x)+Math.abs(p.y-state.pointer.y)>0)queueRemoteTouchMove(touchId,p);
+      e.preventDefault();
+    },{passive:false});
+    const endTouch=e=>{
+      if(touchId===null||!state.pointer)return;
+      const t=[...e.changedTouches].find(x=>x.identifier===touchId);if(!t)return;
+      const p=canvasPoint({clientX:t.clientX,clientY:t.clientY},true)||state.pointer;
+      sendControl({type:'touch',action:e.type==='touchcancel'?'cancel':'up',...p});
+      state.pointer=null;touchId=null;e.preventDefault();
+    };
+    inputLayer.addEventListener('touchend',endTouch,{passive:false});
+    inputLayer.addEventListener('touchcancel',endTouch,{passive:false});
   }
   document.addEventListener('keydown',e=>{if(!state.serial||!$('#control-page').classList.contains('active-page'))return;const active=document.activeElement;if(active&&['INPUT','TEXTAREA','BUTTON'].includes(active.tagName)&&active!==canvas)return;if(e.metaKey && !['c','v','x','a','z'].includes(e.key.toLowerCase()))return;if(e.altKey&&!e.ctrlKey)return;const ignore=['F5','F12'];if(ignore.includes(e.key))return;if(isRemoteKey(e.key)){e.preventDefault();sendControl({type:'key',action:'down',key:e.key,metaState:(e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0)});}});
   document.addEventListener('keyup',e=>{if(!state.serial||!$('#control-page').classList.contains('active-page'))return;const active=document.activeElement;if(active&&['INPUT','TEXTAREA','BUTTON'].includes(active.tagName)&&active!==canvas)return;if(e.metaKey && !['c','v','x','a','z'].includes(e.key.toLowerCase()))return;if(e.altKey&&!e.ctrlKey)return;if(isRemoteKey(e.key)){e.preventDefault();sendControl({type:'key',action:'up',key:e.key,metaState:(e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0)});}});
@@ -442,5 +669,5 @@
   $('#apk-install').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;const fd=new FormData();fd.append('serial',state.serial);fd.append('file',file);toast(`正在安装 ${file.name}…`);try{const r=await api('/api/apk/install',{method:'POST',body:fd});toast(r.message||'APK 安装完成','success');loadApps();}catch(err){toast(err.message,'error');}e.target.value='';});
   $('#shell-form').addEventListener('submit',async e=>{e.preventDefault();const input=$('#shell-command');const command=input.value.trim();if(!command)return;const out=$('#shell-output');out.textContent+=`\n\n$ ${command}\n执行中…`;out.scrollTop=out.scrollHeight;input.value='';try{const r=await api('/api/shell',{method:'POST',body:JSON.stringify({serial:state.serial,command})});out.textContent=out.textContent.replace('执行中…',r.output||'(命令执行完成，无输出)');}catch(err){out.textContent=out.textContent.replace('执行中…',`错误：${err.message}`);}out.scrollTop=out.scrollHeight;});
 
-  (async()=>{try{const v=await fetch('/api/version').then(r=>r.json());$('#version').textContent=`v${v.version}`;$('#footer-version').textContent=`v${v.version} · ${v.gitHash}`;$('#build-date').textContent=v.buildDate||'Go backend';$('#server-address').textContent=location.host;}catch{}checkAuth();})();
+  (async()=>{try{const v=await fetch(`/api/version?ts=${Date.now()}`,{cache:'no-store'}).then(r=>r.json());state.serverVersion=String(v.version||'');$('#version').textContent=`v${v.version}`;$('#footer-version').textContent=`v${v.version} · ${v.gitHash}`;$('#build-date').textContent=v.buildDate||'Go backend';$('#server-address').textContent=location.host;document.documentElement.dataset.gomirrorVersion=v.version;document.documentElement.dataset.gomirrorClientVersion=CLIENT_BUILD_VERSION;if(String(v.version)!==CLIENT_BUILD_VERSION){$('#footer-version').textContent=`前端 ${CLIENT_BUILD_VERSION} / 服务端 ${v.version}（版本不一致）`;$('#footer-version').style.color='#fb7185';}}catch(e){$('#footer-version').textContent='版本信息读取失败';}checkAuth();})();
 })();

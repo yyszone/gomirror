@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-0.1.5}"
+VERSION="${1:-0.1.14}"
 DIST="$ROOT/dist"
 STAGE="$DIST/gomirror-v$VERSION"
 

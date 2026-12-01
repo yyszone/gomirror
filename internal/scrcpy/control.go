@@ -12,19 +12,25 @@ import (
 )
 
 const (
-	controlKeycode       = 0
-	controlText          = 1
-	controlTouch         = 2
-	controlScroll        = 3
-	controlBackOrScreen  = 4
-	controlNotify        = 5
-	controlSettings      = 6
-	controlCollapse      = 7
-	controlGetClipboard  = 8
-	controlSetClipboard  = 9
-	controlDisplayPower  = 10
-	controlRotate        = 11
-	pointerGenericFinger = ^uint64(1) // (uint64) -2
+	controlKeycode      = 0
+	controlText         = 1
+	controlTouch        = 2
+	controlScroll       = 3
+	controlBackOrScreen = 4
+	controlNotify       = 5
+	controlSettings     = 6
+	controlCollapse     = 7
+	controlGetClipboard = 8
+	controlSetClipboard = 9
+	controlDisplayPower = 10
+	controlRotate       = 11
+	// These IDs are part of scrcpy's public control protocol:
+	// -1 is reserved for a mouse pointer, -2 for a generic finger, and -3
+	// for an additional virtual finger. A touch-screen gesture MUST use -2.
+	// Using -1 makes scrcpy treat the event as a mouse event and can result in
+	// taps/swipes being ignored on Android devices.
+	pointerMouse         = ^uint64(0) // -1
+	pointerGenericFinger = ^uint64(1) // -2
 )
 
 // Controller serializes messages sent through scrcpy's native control socket.
@@ -41,7 +47,11 @@ func (c *Controller) send(p []byte) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	// The scrcpy control socket is a local ADB-forwarded TCP connection. A
+	// stalled write should not freeze pointer handling for several seconds.
+	// Always clear the deadline afterwards because net.Conn deadlines persist.
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(1200 * time.Millisecond))
+	defer c.Conn.SetWriteDeadline(time.Time{})
 	return writeAll(c.Conn, p)
 }
 

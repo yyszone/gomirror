@@ -131,7 +131,11 @@ func buildServerArgs(cfg Config, scid string) []string {
 	return []string{"-s", cfg.Serial, "shell", "CLASSPATH=" + remoteServerPath,
 		"app_process", "/", "com.genymobile.scrcpy.Server", Version,
 		"scid=" + scid, "log_level=debug", "video=true", "audio=false", "control=true",
-		"video_codec=h264", "video_bit_rate=" + strconv.Itoa(defaultInt(cfg.BitRate, 4_000_000)),
+		"video_codec=h264", "video_bit_rate=" + strconv.Itoa(defaultInt(cfg.BitRate, 6_000_000)),
+		// A short GOP makes MSE/browser decoder recovery practical. With the
+		// default long keyframe interval, losing one reference frame could leave
+		// a browser frozen for many seconds while it waits for the next IDR.
+		"video_codec_options=i-frame-interval=1",
 		"max_size=" + strconv.Itoa(defaultInt(cfg.MaxSize, 1280)),
 		"max_fps=" + strconv.Itoa(defaultInt(cfg.MaxFPS, 30)),
 		"tunnel_forward=true", "send_device_meta=false", "send_frame_meta=true", "send_dummy_byte=false", "send_stream_meta=true",

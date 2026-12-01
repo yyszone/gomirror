@@ -1,7 +1,7 @@
 package app
 
 var (
-	version     = "0.1.5-dev"
+	version     = "0.1.14-dev"
 	buildDate   = "unknown"
 	commitCount = "0"
 	gitHash     = "source"

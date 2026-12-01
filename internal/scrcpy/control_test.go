@@ -30,13 +30,23 @@ func TestTouchMessage(t *testing.T) {
 		t.Fatalf("bad touch message: %v", b)
 	}
 	if binary.BigEndian.Uint64(b[2:10]) != ^uint64(1) {
-		t.Fatalf("bad pointer id: %x", b[2:10])
+		t.Fatalf("bad generic-finger pointer id: got %#x want %#x", binary.BigEndian.Uint64(b[2:10]), ^uint64(1))
 	}
 	if binary.BigEndian.Uint32(b[10:14]) != 120 || binary.BigEndian.Uint32(b[14:18]) != 640 {
 		t.Fatalf("bad coordinates: %v", b[10:18])
 	}
 	if binary.BigEndian.Uint16(b[18:20]) != 1080 || binary.BigEndian.Uint16(b[20:22]) != 2400 {
 		t.Fatalf("bad dimensions: %v", b[18:22])
+	}
+}
+
+func TestPointerIDConstants(t *testing.T) {
+	// scrcpy reserves -1 for a mouse pointer and -2 for a generic finger.
+	if pointerMouse != ^uint64(0) {
+		t.Fatalf("mouse pointer ID = %#x, want -1", pointerMouse)
+	}
+	if pointerGenericFinger != ^uint64(1) {
+		t.Fatalf("generic finger pointer ID = %#x, want -2", pointerGenericFinger)
 	}
 }
 
