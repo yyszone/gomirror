@@ -319,10 +319,7 @@
     const dev = state.devices.find(d => d.serial === serial);
     $('#device-title').textContent = dev?.model || serial;
     $('#device-meta').textContent = [dev?.ip || serial, dev?.android ? `Android ${dev.android}` : '', dev?.resolution || ''].filter(Boolean).join(' · ');
-    $('#screen-placeholder').classList.remove('hidden');
-    $('#screen-placeholder b').textContent = '正在准备 scrcpy 视频服务';
-    $('#screen-placeholder small').textContent =
-      '正在检查本地 scrcpy-server 资源，请稍候…';    
+    $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='正在启动 scrcpy 视频服务'; $('#screen-placeholder small').textContent='首次使用会自动下载并校验官方 scrcpy-server v5.0.1';
     canvas.style.display='none'; video.style.display='none'; inputLayer.style.display='none'; $('#stream-state').innerHTML='<i class="status-dot amber"></i>正在连接';
     setPage('control');
     if (options.syncRoute !== false) syncDeviceURL(serial);
@@ -452,25 +449,7 @@
             toast(`控制指令失败：${m.error}`,'error');
             sendClientDiag('error', `服务端拒绝控制命令 ${m.commandType}/${m.action} seq=${m.seq}：${m.error}`);
           } else if(m.error){
-            state.streamError = m.error;
-
-            $('#screen-placeholder').classList.remove('hidden');
-            $('#screen-placeholder b').textContent = '投屏连接失败';
-
-            const errorText = String(m.error);
-
-            $('#screen-placeholder small').textContent = errorText;
-
-            toast('投屏启动失败，请查看错误详情', 'error');
-
-            sendClientDiag(
-              'error',
-              `投屏启动失败：${errorText}`
-            );
-
-            if(!$('#logs-modal').classList.contains('hidden')) {
-              loadLogs();
-            }
+            state.streamError=m.error;$('#screen-placeholder').classList.remove('hidden');$('#screen-placeholder b').textContent='投屏连接失败';$('#screen-placeholder small').textContent=m.error;toast(m.error,'error');if(!$('#logs-modal').classList.contains('hidden'))loadLogs();
           }
           if(m.type==='clipboard'){ $('#device-text').value=m.text||''; toast('已读取手机剪贴板','success'); }
           if(m.type==='clipboard-ack')toast('剪贴板已同步到手机','success');
