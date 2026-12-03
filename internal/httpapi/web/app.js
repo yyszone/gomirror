@@ -844,6 +844,17 @@
   $('#apk-install').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;const fd=new FormData();fd.append('serial',state.serial);fd.append('file',file);toast(`正在安装 ${file.name}…`);try{const r=await api('/api/apk/install',{method:'POST',body:fd});toast(r.message||'APK 安装完成','success');loadApps();}catch(err){toast(err.message,'error');}e.target.value='';});
   $('#shell-form').addEventListener('submit',async e=>{e.preventDefault();const input=$('#shell-command');const command=input.value.trim();if(!command)return;const out=$('#shell-output');out.textContent+=`\n\n$ ${command}\n执行中…`;out.scrollTop=out.scrollHeight;input.value='';try{const r=await api('/api/shell',{method:'POST',body:JSON.stringify({serial:state.serial,command})});out.textContent=out.textContent.replace('执行中…',r.output||'(命令执行完成，无输出)');}catch(err){out.textContent=out.textContent.replace('执行中…',`错误：${err.message}`);}out.scrollTop=out.scrollHeight;});
 
-  (async()=>{try{const v=await fetch(`/api/version?ts=${Date.now()}`,{cache:'no-store'}).then(r=>r.json());state.serverVersion=String(v.version||'');$('#version').textContent=`v${v.version}`;$('#footer-version').textContent=`v${v.version} · ${v.gitHash}`;const commitTitle=`Git commit ${v.gitHash||''} · ${v.commitCount||'0'}
+  (async()=>{try{const v=await fetch(`/api/version?ts=${Date.now()}`,{cache:'no-store'}).then(r=>r.json());state.serverVersion=String(v.version||'');$('#version').textContent=`v${v.version}`;const scrcpyVersion = v.scrcpyVersion || '';
+const scrcpyPath = v.scrcpyPath || '';
+
+$('#footer-version').textContent =
+  `v${v.version} · ${v.gitHash || 'unknown'} · ` +
+  (scrcpyVersion ? `scrcpy ${scrcpyVersion}` : 'scrcpy-server 未找到');
+
+$('#footer-version').title =
+  `${commitTitle}\n` +
+  `scrcpy-server: ${scrcpyVersion || '未找到'}\n` +
+  `Resource: ${scrcpyPath || '未找到'}`;
+  const commitTitle=`Git commit ${v.gitHash||''} · ${v.commitCount||'0'}
 ${v.gitMessage||'无提交说明'}`;$('#footer-version').title=commitTitle;$('#version').title=commitTitle;$('#build-date').textContent=v.buildDate||'Go backend';$('#server-address').textContent=location.host;document.documentElement.dataset.gomirrorVersion=v.version;document.documentElement.dataset.gomirrorClientVersion=CLIENT_BUILD_VERSION;if(String(v.version)!==CLIENT_BUILD_VERSION){$('#footer-version').textContent=`前端 ${CLIENT_BUILD_VERSION} / 服务端 ${v.version}（版本不一致）`;$('#footer-version').style.color='#fb7185';}}catch(e){$('#footer-version').textContent='版本信息读取失败';}checkAuth();})();
 })();

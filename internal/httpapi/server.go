@@ -493,7 +493,34 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, sid st
 		MaxAge: int(authSessionLifetime.Seconds()), Expires: expires,
 	})
 }
-func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, app.Info()) }
+
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	info := app.Info()
+
+	// 获取当前实际选中的内嵌 scrcpy-server
+	serverInfo, err := scrcpy.GetServerInfo()
+
+	scrcpyVersion := ""
+	scrcpyPath := ""
+
+	if err == nil && serverInfo != nil {
+		scrcpyVersion = serverInfo.Version
+		scrcpyPath = serverInfo.Path
+	}
+
+	// 保留原有构建信息，并增加 scrcpy-server 信息
+	response := struct {
+		app.BuildInfo
+		ScrcpyVersion string `json:"scrcpyVersion"`
+		ScrcpyPath    string `json:"scrcpyPath"`
+	}{
+		BuildInfo:     info,
+		ScrcpyVersion: scrcpyVersion,
+		ScrcpyPath:    scrcpyPath,
+	}
+
+	writeJSON(w, 200, response)
+}
 
 func (s *Server) handleADBStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

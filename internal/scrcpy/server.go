@@ -43,6 +43,11 @@ type embeddedServer struct {
 	data    []byte
 	hash    string
 }
+// ServerInfo describes the selected embedded scrcpy-server resource.
+type ServerInfo struct {
+	Version string `json:"version"`
+	Path    string `json:"path"`
+}
 
 // EnsureServer returns the selected embedded scrcpy-server file.
 //
@@ -103,6 +108,19 @@ func detectVersion() string {
 		return ""
 	}
 	return versionString(server.version)
+}
+
+// GetServerInfo returns information about the highest embedded server.
+func GetServerInfo() (*ServerInfo, error) {
+	server, err := loadLatestEmbeddedServer()
+	if err != nil {
+		return nil, err
+	}
+
+	return &ServerInfo{
+		Version: "v" + versionString(server.version),
+		Path:    filepath.ToSlash(filepath.Join(assetDir, server.name)),
+	}, nil
 }
 
 // loadLatestEmbeddedServer scans embedded assets and loads the highest version.
