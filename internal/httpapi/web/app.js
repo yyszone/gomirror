@@ -103,7 +103,7 @@
   async function api(path, options = {}) {
     const res = await fetch(path, { credentials: 'same-origin', ...options, headers: { ...(options.body instanceof FormData ? {} : {'Content-Type':'application/json'}), ...(options.headers || {}) } });
     const ct = res.headers.get('content-type') || '';
-    if (res.status === 401) { showLogin('登录已过期，请重新输入访问令牌。'); throw new Error('未登录'); }
+    if (res.status === 401 && path !== '/api/login') { showLogin('登录会话无效或已过期，请重新登录。'); }
     if (!res.ok) {
       let msg = `请求失败 (${res.status})`;
       if (ct.includes('application/json')) { const j = await res.json().catch(() => ({})); msg = j.error || msg; }
@@ -116,7 +116,7 @@
   function showLogin(message = '') { $('#app').classList.add('hidden'); $('#login').classList.remove('hidden'); $('#login-error').textContent = message; $('#token').focus(); }
   function showApp() { $('#login').classList.add('hidden'); $('#app').classList.remove('hidden'); loadDevices(); }
   async function checkAuth() { try { const r = await fetch('/api/auth', {credentials:'same-origin'}); const j = await r.json(); if (j.authenticated) showApp(); else showLogin(); } catch { showLogin('无法连接 gomirror 服务。'); } }
-  $('#login-form').addEventListener('submit', async e => { e.preventDefault(); const btn = $('button', e.currentTarget); btn.disabled = true; try { await api('/api/login', { method:'POST', body:JSON.stringify({token:$('#token').value}) }); $('#token').value=''; showApp(); } catch(err) { $('#login-error').textContent = err.message; } finally { btn.disabled=false; } });
+  $('#login-form').addEventListener('submit', async e => { e.preventDefault(); const btn = $('button', e.currentTarget); const token = $('#token').value; btn.disabled = true; $('#login-error').textContent = '正在验证令牌…'; try { await api('/api/login', { method:'POST', body:JSON.stringify({token}) }); const check = await fetch('/api/auth', {credentials:'same-origin', cache:'no-store'}); const auth = await check.json().catch(() => ({})); if (!check.ok || !auth.authenticated) throw new Error('令牌验证成功，但浏览器没有保存登录 Cookie。请确认访问地址与反向代理域名一致，并检查浏览器 Cookie 设置。'); $('#token').value=''; showApp(); } catch(err) { $('#login-error').textContent = err.message || '登录失败，请检查服务端日志。'; } finally { btn.disabled=false; } });
   $('#logout').addEventListener('click', async () => { try { await api('/api/logout',{method:'POST'}); } catch {} showLogin('已退出登录。'); });
   $('#logout-mobile')?.addEventListener('click', async () => { try { await api('/api/logout',{method:'POST'}); } catch {} showLogin('已退出登录。'); });
 
@@ -348,19 +348,15 @@
     if (state.manualStop || state.serial !== serial || !$('#control-page').classList.contains('active-page')) return;
     const retryable = closeEvent && [1001, 1006, 1011].includes(closeEvent.code);
     if (!retryable || state.streamError) return;
-    if (state.reconnectAttempts >= 5) {
-      $('#stream-state').innerHTML='<i class="status-dot red"></i>网络重连失败';
-      $('#screen-placeholder').classList.remove('hidden');
-      $('#screen-placeholder b').textContent='视频连接已中断';
-      $('#screen-placeholder small').textContent='已自动重试 5 次仍未恢复，请检查公网 IPv6 路由、防火墙或服务端日志，然后点击重新连接。';
-      return;
-    }
-    const delay = Math.min(15000, 1000 * (2 ** state.reconnectAttempts));
+    // Keep retrying indefinitely. Exponential backoff is capped at 30s and
+    // jitter prevents many tabs from reconnecting in lockstep after an outage.
+    const baseDelay = Math.min(30000, 1000 * (2 ** Math.min(state.reconnectAttempts, 5)));
+    const delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
     state.reconnectAttempts++;
     $('#stream-state').innerHTML=`<i class="status-dot amber"></i>${Math.ceil(delay/1000)} 秒后自动重连`;
     $('#screen-placeholder').classList.remove('hidden');
     $('#screen-placeholder b').textContent='网络连接中断，正在恢复投屏';
-    $('#screen-placeholder small').textContent=`第 ${state.reconnectAttempts}/5 次重连；旧画面已清除，避免误以为仍在实时更新。`;
+    $('#screen-placeholder small').textContent=`第 ${state.reconnectAttempts} 次重连；间隔会逐步增加，旧画面已清除，避免误以为仍在实时更新。`;
     state.reconnectTimer=setTimeout(()=>{
       state.reconnectTimer=0;
       if (!state.manualStop && state.serial===serial) connectStream(serial);
@@ -415,7 +411,11 @@
       else if(typeof e.data==='string'){
         try{
           const m=JSON.parse(e.data);
-          if(m.type==='session-info'){
+          if(m.type==='stream-gap'){
+            state.waitingKey=true;
+            if(state.msePlayer && typeof state.msePlayer.resync==='function')state.msePlayer.resync();
+            sendClientDiag('warn','外网链路短时拥塞：已丢弃过期视频帧，等待 H.264 关键帧恢复');
+          } else if(m.type==='session-info'){
             const labels={smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
             if(m.shared && state.streamProfile!=='auto' && state.streamProfile!==m.profile){
               state.streamProfile=m.profile; profileSelect.value=m.profile;
@@ -606,7 +606,7 @@
       throw new Error(`当前浏览器不支持 ${cfg.codec} 的 MSE 原生解码。请升级浏览器，或改用 Chrome / Edge / Firefox / Safari。`);
     }
     const mseTuning = state.streamProfile === 'smooth'
-      ? {fps:45,maxQueue:4,batchSize:2,batchDelayMs:30}
+      ? {fps:30,maxQueue:4,batchSize:2,batchDelayMs:30}
       : state.streamProfile === 'quality'
         ? {fps:45,maxQueue:10,batchSize:4,batchDelayMs:70}
         : {fps:30,maxQueue:6,batchSize:3,batchDelayMs:45};

@@ -11,10 +11,10 @@ func TestApplyStreamProfiles(t *testing.T) {
 		name, mode, profile        string
 		size, fps, bitrate, iframe int
 	}{
-		{"smooth-mse", "mse", "smooth", 800, 45, 1_800_000, 1},
+		{"smooth-mse", "mse", "smooth", 800, 30, 1_400_000, 1},
 		{"balanced-mse", "mse", "balanced", 1024, 30, 3_500_000, 1},
 		{"quality-mse", "mse", "quality", 1600, 45, 7_000_000, 2},
-		{"smooth-webcodecs", "webcodecs", "smooth", 960, 60, 2_500_000, 1},
+		{"smooth-webcodecs", "webcodecs", "smooth", 960, 30, 1_800_000, 1},
 		{"balanced-webcodecs", "webcodecs", "balanced", 1280, 60, 6_000_000, 1},
 		{"quality-webcodecs", "webcodecs", "quality", 1920, 60, 10_000_000, 2},
 	}

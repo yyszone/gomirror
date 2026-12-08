@@ -11,8 +11,12 @@ rm -f "$OUT"
 FILES=(
   .gitignore Makefile README.md LICENSE THIRD_PARTY_NOTICES.md
   go.mod SOURCE_VERSION config.example.env
-  cmd internal scripts tests assets packaging
+  cmd internal scripts tests
 )
+# Some source snapshots do not contain optional asset/packaging directories.
+for optional in assets packaging; do
+  if [[ -e "$ROOT/$optional" ]]; then FILES+=("$optional"); fi
+done
 if [[ -f "$ROOT/go.sum" ]]; then FILES+=(go.sum); fi
 
 TMP_DIR="$(mktemp -d)"
@@ -27,10 +31,10 @@ printf '%s\n' "$VERSION" > "$TMP_DIR/SOURCE_VERSION"
 cd "$TMP_DIR"
 zip -qr "$OUT" "${FILES[@]}" \
   -x '*/.DS_Store' '*/.git/*' '*/data/*' '*/dist/*' '*/build/*' '*/node_modules/*' \
-     '*/gomirror.log*' '*/scrcpy-server*' '*.exe' '*.dll' '*.so' '*.dylib'
+     '*/gomirror.log*' '*.exe' '*.dll' '*.so' '*.dylib'
 
-if unzip -l "$OUT" | grep -Eq '(^|/)(gomirror-windows-amd64\.exe|scrcpy-server-v[0-9].*)$'; then
-  echo "源码 ZIP 意外包含运行二进制或 scrcpy-server" >&2
+if unzip -l "$OUT" | grep -Eq '(^|/)gomirror-windows-amd64\.exe$'; then
+  echo "源码 ZIP 意外包含 GoMirror 运行二进制" >&2
   exit 1
 fi
 

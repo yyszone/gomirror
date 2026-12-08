@@ -92,3 +92,87 @@
 .secure-screen-card button{pointer-events:auto;border:1px solid rgba(114,188,224,.32);background:rgba(28,72,102,.48);color:#c7eaff;border-radius:8px;padding:7px 16px;font-size:10px}
 .secure-screen-card button:hover{background:rgba(37,104,145,.7);border-color:#75c8eb}
 @media(max-width:560px){.secure-screen-overlay{padding:8px}.secure-screen-card{padding:14px 12px;border-radius:13px}.secure-screen-icon{width:42px;height:42px;margin-bottom:8px}.secure-screen-icon svg{width:29px;height:29px}.secure-screen-card h3{margin:7px 0;font-size:13px}.secure-screen-card p{font-size:9px;line-height:1.5}.secure-screen-card .secure-screen-note{font-size:8px}.secure-screen-metrics{margin:9px 0;gap:7px;font-size:7px}.secure-screen-card button{padding:6px 13px}}
+
+
+/* Adaptive screen toolbar: controls wrap instead of colliding at tablet widths. */
+.screen-toolbar{
+  height:auto;
+  min-height:47px;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:flex-start;
+  gap:7px;
+  padding:7px 10px;
+}
+.screen-toolbar .toolbar-group{
+  display:flex;
+  flex:0 0 auto;
+  flex-wrap:nowrap;
+  align-items:center;
+  justify-content:flex-start;
+  gap:5px;
+  min-width:0;
+}
+.screen-toolbar .tool-btn{
+  width:32px;
+  height:32px;
+  min-width:32px;
+  max-width:none;
+  flex:0 0 32px;
+  padding:0;
+}
+.screen-toolbar .stream-profile-control{
+  display:flex;
+  flex:0 1 auto;
+  align-items:center;
+  justify-content:flex-end;
+  gap:7px;
+  min-width:0;
+  max-width:100%;
+  margin-left:auto;
+  white-space:nowrap;
+}
+.screen-toolbar .stream-profile-control select{
+  width:auto;
+  min-width:0;
+  max-width:min(180px,38vw);
+}
+@media (max-width:1050px) and (min-width:561px){
+  .screen-toolbar{justify-content:space-between;gap:6px;padding:7px 8px}
+  .screen-toolbar .stream-profile-control{
+    flex:1 0 100%;
+    justify-content:flex-end;
+    margin-left:0;
+    padding-top:5px;
+    border-top:1px solid rgba(70,91,120,.35);
+  }
+}
+@media (max-width:560px){
+  .screen-toolbar{justify-content:center;gap:5px;padding:6px}
+  .screen-toolbar .toolbar-group:first-child{flex:1 0 100%;justify-content:center}
+  .screen-toolbar .toolbar-group:not(:first-child){flex:1 1 0;justify-content:center}
+  .screen-toolbar .tool-btn{width:31px;height:30px;min-width:31px;flex-basis:31px}
+  .screen-toolbar .stream-profile-control{
+    flex:1 0 100%;
+    justify-content:center;
+    margin:1px 0 0;
+    padding-top:5px;
+    border-top:1px solid rgba(70,91,120,.35);
+  }
+
+}
+@media (max-width:380px){
+  .screen-toolbar{gap:4px;padding:5px}
+  .screen-toolbar .toolbar-group{gap:3px}
+  .screen-toolbar .tool-btn{width:29px;height:29px;min-width:29px;flex-basis:29px}
+}
+
+.screen-toolbar .stream-profile-control select{
+      width:9em;
+      min-width:9em;
+      max-width:9em;
+      height:30px;
+      padding-left:5px;
+      padding-right:18px;
+  }

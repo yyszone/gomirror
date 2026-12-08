@@ -43,13 +43,15 @@ type streamPacket struct {
 }
 
 type streamViewer struct {
-	id     uint64
-	conn   net.Conn
-	out    *wsOutput
-	queue  chan streamPacket
-	ctx    context.Context
-	cancel context.CancelFunc
-	once   sync.Once
+	id            uint64
+	conn          net.Conn
+	out           *wsOutput
+	queue         chan streamPacket
+	ctx           context.Context
+	cancel        context.CancelFunc
+	once          sync.Once
+	waitingKey    bool // after dropping queued H.264 deltas, wait for the next IDR
+	droppedFrames uint64
 }
 
 func (v *streamViewer) close() {
@@ -199,6 +201,7 @@ func (d *deviceStream) addViewer(v *streamViewer) (int, string, error) {
 	// A late-joining browser needs the stream size and codec config, followed by
 	// the latest IDR frame. It can then decode immediately without restarting
 	// the Android encoder or disturbing other viewers.
+	v.waitingKey = d.latestKey == nil
 	for _, packet := range []*streamPacket{d.latestMeta, d.latestConfig, d.latestKey} {
 		if packet == nil {
 			continue
@@ -382,6 +385,7 @@ func (d *deviceStream) reconfigure(profile string, automatic bool) error {
 func (d *deviceStream) broadcastAndFlush(p streamPacket) {
 	d.mu.Lock()
 	for v := range d.viewers {
+		v.waitingKey = true
 		for {
 			select {
 			case <-v.queue:
@@ -415,29 +419,74 @@ func (d *deviceStream) broadcast(p streamPacket) {
 			d.latestKey = &copy
 		}
 	}
-	slow := make([]*streamViewer, 0)
 	for v := range d.viewers {
-		queued := p
-		queued.enqueuedAt = time.Now()
-		select {
-		case v.queue <- queued:
-		default:
-			delete(d.viewers, v)
-			slow = append(slow, v)
-		}
-	}
-	idle := len(d.viewers) == 0 && len(slow) > 0 && !d.closed
-	if idle {
-		d.closed = true
+		d.enqueueViewerLocked(v, p)
 	}
 	d.mu.Unlock()
-	for _, v := range slow {
-		d.server.logs.Log("warn", "stream", "设备 %s：一个浏览器的视频发送队列积压超过 %d 个包，已单独断开该慢客户端，不影响其他窗口", d.serial, cap(v.queue))
-		v.close()
+}
+
+// enqueueViewerLocked keeps each browser's queue bounded without disconnecting
+// it just because a WAN link briefly slows down. Once queued H.264 reference
+// frames are discarded, delta frames are skipped until the next IDR keyframe.
+// The metadata and SPS/PPS config are replayed so the browser can recover.
+func (d *deviceStream) enqueueViewerLocked(v *streamViewer, p streamPacket) {
+	queued := p
+	queued.enqueuedAt = time.Now()
+	isVideo := p.opcode == 2
+	isMeta := isVideo && p.flags&4 != 0
+	isConfig := isVideo && p.flags&1 != 0
+	isKey := isVideo && p.flags&2 != 0
+
+	if isVideo && v.waitingKey && !isMeta && !isConfig && !isKey {
+		v.droppedFrames++
+		return
 	}
-	if idle {
-		d.server.removeDeviceStream(d)
-		d.cancel()
+
+	select {
+	case v.queue <- queued:
+		if isKey {
+			v.waitingKey = false
+		}
+		return
+	default:
+	}
+
+	// Queue is saturated: discard stale packets, replay stream metadata/config,
+	// then wait for the next complete IDR instead of killing the WebSocket.
+	for {
+		select {
+		case <-v.queue:
+		default:
+			goto drained
+		}
+	}
+
+drained:
+	v.waitingKey = true
+	v.droppedFrames++
+	gap := &streamPacket{opcode: 1, data: []byte(`{"type":"stream-gap"}`)}
+	push := func(packet *streamPacket) {
+		if packet == nil {
+			return
+		}
+		copy := *packet
+		copy.enqueuedAt = time.Now()
+		select {
+		case v.queue <- copy:
+		default:
+		}
+	}
+	push(gap)
+	push(d.latestMeta)
+	push(d.latestConfig)
+	if isKey {
+		push(&queued)
+		v.waitingKey = false
+	} else if !isVideo {
+		push(&queued)
+	} else if isMeta || isConfig {
+		// The current metadata/config packet is already represented by the
+		// latest cached pointer pushed above.
 	}
 }
 
@@ -459,7 +508,11 @@ func (d *deviceStream) writeViewer(v *streamViewer) error {
 				return err
 			}
 		case <-statsTicker.C:
-			if frames > 0 {
+			d.mu.Lock()
+			droppedFrames := v.droppedFrames
+			v.droppedFrames = 0
+			d.mu.Unlock()
+			if frames > 0 || droppedFrames > 0 {
 				avg := time.Duration(0)
 				if frames > 0 {
 					avg = writeTotal / time.Duration(frames)
@@ -468,7 +521,7 @@ func (d *deviceStream) writeViewer(v *streamViewer) error {
 				if frames > 0 {
 					queueAvg = queueWaitTotal / time.Duration(frames)
 				}
-				d.server.logs.Log("info", "stream", "设备 %s 浏览器 #%d 下行统计：FPS=%.1f 流量=%.2fMiB 写入均值=%s 峰值=%s 慢写入=%d 排队均值=%s 峰值=%s 队列=%d/%d", d.serial, v.id, float64(frames)/5, float64(bytesSent)/(1024*1024), avg, writeMax, slowWrites, queueAvg, queueWaitMax, len(v.queue), cap(v.queue))
+				d.server.logs.Log("info", "stream", "设备 %s 浏览器 #%d 下行统计：FPS=%.1f 流量=%.2fMiB 写入均值=%s 峰值=%s 慢写入=%d 丢弃帧=%d 排队均值=%s 峰值=%s 队列=%d/%d", d.serial, v.id, float64(frames)/5, float64(bytesSent)/(1024*1024), avg, writeMax, slowWrites, droppedFrames, queueAvg, queueWaitMax, len(v.queue), cap(v.queue))
 				frames, bytesSent, slowWrites, writeTotal, writeMax, queueWaitTotal, queueWaitMax = 0, 0, 0, 0, 0, 0, 0
 			}
 		case p := <-v.queue:

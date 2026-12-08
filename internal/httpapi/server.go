@@ -1316,7 +1316,7 @@ type streamProfile struct {
 }
 
 var streamProfiles = map[string]streamProfile{
-	"smooth":   {name: "流畅优先", webCodecsSize: 960, webCodecsFPS: 60, webCodecsBitRate: 2_500_000, mseSize: 800, mseFPS: 45, mseBitRate: 1_800_000, iFrameInterval: 1},
+	"smooth":   {name: "流畅优先", webCodecsSize: 960, webCodecsFPS: 30, webCodecsBitRate: 1_800_000, mseSize: 800, mseFPS: 30, mseBitRate: 1_400_000, iFrameInterval: 1},
 	"balanced": {name: "均衡", webCodecsSize: 1280, webCodecsFPS: 60, webCodecsBitRate: 6_000_000, mseSize: 1024, mseFPS: 30, mseBitRate: 3_500_000, iFrameInterval: 1},
 	"quality":  {name: "画质优先", webCodecsSize: 1920, webCodecsFPS: 60, webCodecsBitRate: 10_000_000, mseSize: 1600, mseFPS: 45, mseBitRate: 7_000_000, iFrameInterval: 2},
 }

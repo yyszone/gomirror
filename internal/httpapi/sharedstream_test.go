@@ -165,3 +165,52 @@ func TestServeWebInjectsBuildVersionIntoFrontend(t *testing.T) {
 func appVersionForTest() string {
 	return app.Info().Version
 }
+
+func TestSlowViewerQueueDropsDeltasUntilNextKeyframe(t *testing.T) {
+	d := &deviceStream{}
+	v := &streamViewer{queue: make(chan streamPacket, 4)}
+	d.latestMeta = &streamPacket{opcode: 2, flags: 4, data: []byte("meta")}
+	d.latestConfig = &streamPacket{opcode: 2, flags: 1, data: []byte("config")}
+
+	for i := 0; i < cap(v.queue); i++ {
+		v.queue <- streamPacket{opcode: 2, data: []byte("stale-delta")}
+	}
+	d.enqueueViewerLocked(v, streamPacket{opcode: 2, data: []byte("new-delta")})
+	if !v.waitingKey {
+		t.Fatal("viewer should wait for a keyframe after queue overflow")
+	}
+	if got := len(v.queue); got != 3 {
+		t.Fatalf("queue should contain gap signal, metadata and config, got %d packets", got)
+	}
+	if first := <-v.queue; first.opcode != 1 || string(first.data) != `{"type":"stream-gap"}` {
+		t.Fatalf("first recovery packet should signal stream gap, got %+v", first)
+	}
+	d.enqueueViewerLocked(v, streamPacket{opcode: 2, data: []byte("another-delta")})
+	if got := len(v.queue); got != 2 {
+		t.Fatalf("delta frame should be skipped while waiting for IDR, queue=%d", got)
+	}
+	d.enqueueViewerLocked(v, streamPacket{opcode: 2, flags: 2, data: []byte("idr")})
+	if v.waitingKey {
+		t.Fatal("viewer should leave keyframe wait after receiving IDR")
+	}
+	if got := len(v.queue); got != 3 {
+		t.Fatalf("expected metadata, config and IDR, got %d packets", got)
+	}
+}
+
+func TestSlowViewerQueueKeepsCurrentKeyframeOnOverflow(t *testing.T) {
+	d := &deviceStream{}
+	v := &streamViewer{queue: make(chan streamPacket, 4)}
+	d.latestMeta = &streamPacket{opcode: 2, flags: 4, data: []byte("meta")}
+	d.latestConfig = &streamPacket{opcode: 2, flags: 1, data: []byte("config")}
+	for i := 0; i < cap(v.queue); i++ {
+		v.queue <- streamPacket{opcode: 2, data: []byte("stale-delta")}
+	}
+	d.enqueueViewerLocked(v, streamPacket{opcode: 2, flags: 2, data: []byte("idr")})
+	if v.waitingKey {
+		t.Fatal("current IDR should immediately restore decoding")
+	}
+	if got := len(v.queue); got != 4 {
+		t.Fatalf("expected gap signal, metadata, config and current IDR, got %d packets", got)
+	}
+}

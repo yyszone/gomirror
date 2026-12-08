@@ -569,6 +569,17 @@
       return false;
     }
 
+    resync() {
+      if (this.destroyed) return;
+      this.waitingKey = true;
+      this.pendingSample = null;
+      this.readySamples = [];
+      this.queue = [];
+      if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = 0; }
+      if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = 0; }
+      this.waitingForData = true;
+    }
+
     fail(error) {
       if (this.destroyed) return;
       this.onError(error instanceof Error ? error : new Error(String(error)));

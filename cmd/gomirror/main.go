@@ -78,7 +78,11 @@ func main() {
 		_ = httpServer.Shutdown(shutdownCtx)
 		srv.Log("info", "system", "gomirror 收到关闭信号，HTTP 服务正在退出")
 	}()
-	log.Printf("启动完成：浏览器访问 http://127.0.0.1:%s", portFromAddr(*listen))
+	log.Println("========================================")
+	log.Printf("GoMirror %s 启动完成", app.Info().Version)
+	log.Println("浏览器访问地址：")
+	printAccessURLs(*listen)
+	log.Println("========================================")
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
@@ -110,4 +114,56 @@ func displayListen(addr string) string {
 		return "http://[::]:" + port + "（IPv4/IPv6 通配监听）"
 	}
 	return "http://" + addr
+}
+
+func printAccessURLs(listen string) {
+	port := portFromAddr(listen)
+	host, _, err := net.SplitHostPort(listen)
+	if err == nil && host != "" && host != "0.0.0.0" && host != "::" {
+		log.Printf("  http://%s", listen)
+		return
+	}
+	log.Printf("  本机：http://127.0.0.1:%s", port)
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		log.Printf("  获取网卡失败：%v", err)
+		return
+	}
+	type item struct {
+		name string
+		ip   net.IP
+	}
+	var list []item
+	seen := map[string]bool{}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, e := iface.Addrs()
+		if e != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ip, _, e := net.ParseCIDR(a.String())
+			if e != nil || ip == nil || !ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
+				continue
+			}
+			key := ip.String()
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			list = append(list, item{iface.Name, ip})
+		}
+	}
+	for _, a := range list {
+		if a.ip.To4() != nil {
+			log.Printf("  IPv4：http://%s:%s [%s]", a.ip, port, a.name)
+		} else {
+			log.Printf("  IPv6：http://[%s]:%s [%s]", a.ip, port, a.name)
+		}
+	}
+	if len(list) == 0 {
+		log.Println("  未发现可用的非回环 IPv4/IPv6 地址")
+	}
 }
