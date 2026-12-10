@@ -1075,17 +1075,74 @@
   $('#screen-shot').addEventListener('click',async()=>{try{const res=await fetch(`/api/screenshot?serial=${encodeURIComponent(state.serial)}`,{credentials:'same-origin'});if(!res.ok)throw new Error(await res.text());const blob=await res.blob();downloadBlob(blob,`screenshot-${Date.now()}.png`);toast('截图已保存','success');}catch(e){toast(e.message,'error');}});
   $('#send-text').addEventListener('click',async()=>{const input=$('#device-text');if(!input.value)return;await control('text',{text:input.value});input.value='';});
   $('#device-text').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('#send-text').click();}});
-  $('#record-start').addEventListener('click',async()=>{
-    if(!state.serial){toast('请先连接手机','error');return;}
-    const start=$('#record-start'),stop=$('#record-stop'),status=$('#record-state'),download=$('#record-download');
-    start.disabled=true;download.classList.add('hidden');status.textContent='正在启动手机端录屏…';
-    try{
-      const result=await api('/api/recording/start',{method:'POST',body:JSON.stringify({serial:state.serial})});
-      state.recordingId=result.id;state.recordingSerial=state.serial;
-      stop.disabled=false;status.textContent=result.message||'正在录制 scrcpy 音视频流';
-      clearInterval(state.recordingPollTimer);state.recordingPollTimer=setInterval(pollRecordingStatus,2000);
-      pollRecordingStatus();
-    }catch(err){start.disabled=false;status.textContent=err.message;sendClientDiag('error',`启动录屏失败：${err.message}`);toast(err.message,'error');}
+  $('#record-start').addEventListener('click', async () => {
+      if (!state.serial) {
+          toast('请先连接手机', 'error');
+          return;
+      }
+
+      const value = prompt(
+          '请输入录屏时长（秒）：\n\n0 = 持续录制，手动停止\n600 = 录制 10 分钟\n3600 = 录制 1 小时\n最大 86400 秒',
+          '0'
+      );
+
+      if (value === null) return;
+
+      const durationSeconds = Number(value);
+
+      if (
+          !Number.isInteger(durationSeconds) ||
+          durationSeconds < 0 ||
+          durationSeconds > 86400
+      ) {
+          toast('录屏时长必须是 0 到 86400 之间的整数', 'error');
+          return;
+      }
+
+      const start = $('#record-start');
+      const stop = $('#record-stop');
+      const status = $('#record-state');
+      const download = $('#record-download');
+
+      start.disabled = true;
+      download.classList.add('hidden');
+
+      status.textContent = '正在启动手机端录屏…';
+
+      try {
+          const result = await api('/api/recording/start', {
+              method: 'POST',
+              body: JSON.stringify({
+                  serial: state.serial,
+                  durationSeconds
+              })
+          });
+
+          state.recordingId = result.id;
+          state.recordingSerial = state.serial;
+
+          stop.disabled = false;
+          status.textContent = result.message || '正在录制';
+
+          clearInterval(state.recordingPollTimer);
+
+          state.recordingPollTimer = setInterval(
+              pollRecordingStatus,
+              2000
+          );
+
+          pollRecordingStatus();
+      } catch (err) {
+          start.disabled = false;
+          status.textContent = err.message;
+
+          sendClientDiag(
+              'error',
+              `启动录屏失败：${err.message}`
+          );
+
+          toast(err.message, 'error');
+      }
   });
   $('#record-stop').addEventListener('click',async()=>{
     if(!state.recordingSerial)return;

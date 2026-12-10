@@ -851,24 +851,30 @@ func (d *deviceStream) configureLiveAudio(codec string, payload []byte) bool {
 }
 
 func (d *deviceStream) recordAudio(payload []byte, pts int64) {
-	d.mu.Lock()
-	decoder := d.liveAudio
-	d.mu.Unlock()
+    d.mu.Lock()
+    decoder := d.liveAudio
+    codec := d.audioCodec
+    config := append([]byte(nil), d.audioConfigData...)
+    d.mu.Unlock()
 
-	// 这里保留 FFmpeg 实时 Opus -> PCM 解码。
-	// 这是浏览器声音播放功能，不是录屏合成。
-	if decoder != nil {
-		if err := decoder.WritePacket(payload, pts); err != nil {
-			d.server.logs.Log(
-				"error",
-				"audio",
-				"设备 %s：FFmpeg 实时音频输入失败：%v",
-				d.serial,
-				err,
-			)
-		}
-	}
+    // 独立保存设备 Opus 音频，不依赖浏览器是否开启声音。
+    // 每台设备只写入自己的录屏会话，不会因多个观看者重复录制。
+    d.server.recordingAudioPacket(d.serial, codec, config, payload, pts)
+
+    // 保留原有 FFmpeg 实时 Opus -> PCM 解码和浏览器播放功能。
+    if decoder != nil {
+        if err := decoder.WritePacket(payload, pts); err != nil {
+            d.server.logs.Log(
+                "error",
+                "audio",
+                "设备 %s：FFmpeg 实时音频输入失败：%v",
+                d.serial,
+                err,
+            )
+        }
+    }
 }
+
 
 func (d *deviceStream) broadcastAudioPCM(pcm []byte) {
 	if len(pcm) == 0 {
