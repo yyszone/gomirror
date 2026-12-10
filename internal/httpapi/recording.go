@@ -201,7 +201,6 @@ func (s *Server) handleRecordingStart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
-
 	remote := "/sdcard/Download/GoMirror-" + id + ".mp4"
 	command := "mkdir -p /sdcard/Download; "
 	command += "/system/bin/screenrecord "
