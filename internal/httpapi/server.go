@@ -48,17 +48,21 @@ type Config struct {
 }
 
 type Server struct {
-	cfg          Config
-	adb          adb.Client
-	tokenSalt    []byte
-	tokenHash    []byte
-	logs         *opslog.Logger
-	mu           sync.Mutex
-	sessions     map[string]*deviceStream
-	authMu       sync.Mutex
-	authSessions map[string]time.Time
-	detailsMu    sync.Mutex
-	detailsCache map[string]deviceCacheEntry
+	cfg               Config
+	adb               adb.Client
+	tokenSalt         []byte
+	tokenHash         []byte
+	logs              *opslog.Logger
+	mu                sync.Mutex
+	sessions          map[string]*deviceStream
+	authMu            sync.Mutex
+	authSessions      map[string]time.Time
+	detailsMu         sync.Mutex
+	detailsCache      map[string]deviceCacheEntry
+	recordingMu       sync.Mutex
+	recordingTokens   map[string]*recordingUploadToken
+	recordingFiles    map[string]recordingFile
+	recordingSessions map[string]*deviceScreenRecording
 }
 
 type deviceCacheEntry struct {
@@ -110,7 +114,17 @@ func New(cfg Config) (*Server, string, error) {
 		return nil, "", fmt.Errorf("初始化运行日志失败：%w", err)
 	}
 	s := &Server{cfg: cfg, adb: adb.Client{Path: adb.FindADB(cfg.ADBPath)}, tokenSalt: salt, tokenHash: tokenHash, logs: logs,
-		sessions: map[string]*deviceStream{}, authSessions: authSessions, detailsCache: map[string]deviceCacheEntry{}}
+		sessions: map[string]*deviceStream{}, authSessions: authSessions, detailsCache: map[string]deviceCacheEntry{},
+		recordingTokens:   map[string]*recordingUploadToken{},
+		recordingFiles:    map[string]recordingFile{},
+		recordingSessions: map[string]*deviceScreenRecording{},
+	}
+	if err := s.loadRecordingIndex(); err != nil {
+		return nil, "", fmt.Errorf("加载录屏索引失败：%w", err)
+	}
+	if err := s.loadRecordingTokens(); err != nil {
+		return nil, "", fmt.Errorf("加载录屏上传凭据失败：%w", err)
+	}
 	s.logs.Log("info", "system", "gomirror %s 初始化；ADB 路径：%s", app.Info().Version, s.adb.Path)
 	return s, initialToken, nil
 }
@@ -312,6 +326,18 @@ func (s *Server) apiRouter() http.Handler {
 	m.HandleFunc("/api/logs", s.handleLogs)
 	m.HandleFunc("/api/logs/clear", s.handleLogsClear)
 	m.HandleFunc("/api/auth/change-token", s.handleChangeToken)
+	m.HandleFunc("/api/recording/start", s.handleRecordingStart)
+	m.HandleFunc("/api/recording/stop", s.handleRecordingStop)
+	m.HandleFunc("/api/recording/status", s.handleRecordingStatus)
+	m.HandleFunc("/api/recording/list", s.handleRecordingList)
+	m.HandleFunc("/api/recording/download", s.handleRecordingDownload)
+	m.HandleFunc("/api/recording/delete", s.handleRecordingDelete)
+	m.HandleFunc("/api/scrcpy-server/info", s.handleScrcpyServerInfo)
+	m.HandleFunc("/api/scrcpy-server/check", s.handleScrcpyServerCheck)
+	m.HandleFunc("/api/scrcpy-server/update", s.handleScrcpyServerUpdate)
+	m.HandleFunc("/api/scrcpy-server/upload", s.handleScrcpyServerUpload)
+	m.HandleFunc("/api/scrcpy-server/rollback", s.handleScrcpyServerRollback)
+	m.HandleFunc("/api/scrcpy-server/reset", s.handleScrcpyServerReset)
 	return m
 }
 
@@ -498,7 +524,7 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 	info := app.Info()
 
 	// 获取当前实际选中的内嵌 scrcpy-server
-	serverInfo, err := scrcpy.GetServerInfo()
+	serverInfo, err := scrcpy.GetServerInfo(s.cfg.DataDir)
 
 	scrcpyVersion := ""
 	scrcpyPath := ""
@@ -751,6 +777,16 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 			v = "true"
 		}
 		args = []string{"shell", "svc", "power", "stayon", v}
+	case "media_mute":
+		args = []string{
+			"shell", "cmd", "media_session",
+			"volume", "--stream", "3", "--set", "0",
+		}
+	case "media_volume":
+		args = []string{
+			"shell", "cmd", "media_session",
+			"volume", "--stream", "3", "--set", "10",
+		}
 	default:
 		writeJSON(w, 400, map[string]any{"error": "未知操作"})
 		return
@@ -1150,7 +1186,7 @@ func (s *Server) streamToWebSocket(parent context.Context, ws net.Conn, serial, 
 	}
 
 	viewerCtx, viewerCancel := context.WithCancel(parent)
-	viewer := &streamViewer{conn: ws, out: &wsOutput{conn: ws}, queue: make(chan streamPacket, streamViewerQueueSize), ctx: viewerCtx, cancel: viewerCancel}
+	viewer := &streamViewer{conn: ws, out: &wsOutput{conn: ws}, queue: make(chan streamPacket, streamViewerQueueSize), audioQueue: make(chan streamPacket, 64), ctx: viewerCtx, cancel: viewerCancel}
 	viewerCount, activeProfile, err := ds.addViewer(viewer)
 	if err != nil {
 		viewerCancel()
@@ -1316,6 +1352,7 @@ type streamProfile struct {
 }
 
 var streamProfiles = map[string]streamProfile{
+	"low":      {name: "极限省流", webCodecsSize: 640, webCodecsFPS: 20, webCodecsBitRate: 900_000, mseSize: 640, mseFPS: 20, mseBitRate: 800_000, iFrameInterval: 1},
 	"smooth":   {name: "流畅优先", webCodecsSize: 960, webCodecsFPS: 30, webCodecsBitRate: 1_800_000, mseSize: 800, mseFPS: 30, mseBitRate: 1_400_000, iFrameInterval: 1},
 	"balanced": {name: "均衡", webCodecsSize: 1280, webCodecsFPS: 60, webCodecsBitRate: 6_000_000, mseSize: 1024, mseFPS: 30, mseBitRate: 3_500_000, iFrameInterval: 1},
 	"quality":  {name: "画质优先", webCodecsSize: 1920, webCodecsFPS: 60, webCodecsBitRate: 10_000_000, mseSize: 1600, mseFPS: 45, mseBitRate: 7_000_000, iFrameInterval: 2},
@@ -1423,6 +1460,9 @@ type controlCommand struct {
 	VScroll   float64 `json:"vScroll"`
 	On        bool    `json:"on"`
 	MetaState int     `json:"metaState"`
+	Repeat    uint32  `json:"repeat"`
+	Paste     bool    `json:"paste"`
+	Enabled   bool    `json:"enabled"`
 }
 
 type wsOutput struct {
@@ -1439,6 +1479,26 @@ func (o *wsOutput) send(op byte, p []byte) error {
 // sendVideo writes a WebSocket video envelope and the H.264 payload as two
 // buffers. net.Buffers uses writev on TCP where available, avoiding a second
 // full-frame allocation/copy in the hot video path.
+func (o *wsOutput) sendAudio(pts uint64, payload []byte) error {
+	var header [13]byte
+	header[0] = 0x80 // binary envelope marker: audio packet
+	binary.BigEndian.PutUint64(header[1:9], pts)
+	binary.BigEndian.PutUint32(header[9:13], uint32(len(payload)))
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return writeWSFramePartsTimeout(o.conn, 2, 2*time.Second, header[:], payload)
+}
+
+// sendAudioPCM sends server-decoded stereo 48 kHz signed 16-bit PCM.
+func (o *wsOutput) sendAudioPCM(payload []byte) error {
+	var header [13]byte
+	header[0] = 0x81 // binary envelope marker: PCM audio packet
+	binary.BigEndian.PutUint32(header[9:13], uint32(len(payload)))
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return writeWSFramePartsTimeout(o.conn, 2, 2*time.Second, header[:], payload)
+}
+
 func (o *wsOutput) sendVideo(flags byte, pts uint64, payload []byte) error {
 	var header [13]byte
 	header[0] = flags
@@ -1526,6 +1586,12 @@ func readWSMessages(ctx context.Context, ws net.Conn, st *stream, out *wsOutput)
 			continue
 		}
 		if cmd.Type == "ping" {
+			continue
+		}
+		if cmd.Type == "audio-playback" {
+			if st.shared != nil {
+				st.shared.setViewerAudio(st.viewer, cmd.Enabled)
+			}
 			continue
 		}
 		if cmd.Type == "diag" {
@@ -1692,7 +1758,7 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 		if c.Action == "up" {
 			action = 1
 		}
-		return ctrl.Key(action, code, uint32(c.MetaState))
+		return ctrl.KeyRepeat(action, code, c.Repeat, uint32(c.MetaState))
 	case "text":
 		if len(c.Text) > 2048 {
 			return errors.New("文本不能超过 2048 字节")
@@ -1722,7 +1788,7 @@ func handleADBControl(ctx context.Context, st *stream, c *controlCommand) error 
 	case "clipboard-get":
 		return ctrl.GetClipboard(0)
 	case "clipboard-set":
-		return ctrl.SetClipboard(uint64(time.Now().UnixNano()), c.Text, true)
+		return ctrl.SetClipboard(uint64(time.Now().UnixNano()), c.Text, c.Paste)
 	case "scroll":
 		screenW, screenH := st.screenSize()
 		if screenW <= 0 || screenH <= 0 {
@@ -1796,11 +1862,17 @@ func androidKeyCode(k string) (uint32, bool) {
 		"Enter": 66, "Backspace": 67, "Escape": 4, "Tab": 61, " ": 62,
 		"ArrowUp": 19, "ArrowDown": 20, "ArrowLeft": 21, "ArrowRight": 22,
 		"Home": 3, "End": 123, "PageUp": 92, "PageDown": 93, "Delete": 112,
-		"Shift": 59, "Control": 113, "Alt": 57, "Meta": 117, "Back": 4,
+		"Shift": 59, "Control": 113, "Alt": 57, "Meta": 117, "CapsLock": 115, "Insert": 124, "ContextMenu": 82, "PrintScreen": 120, "Pause": 121, "NumLock": 143, "ScrollLock": 116, "Back": 4,
+		"!": 8, "$": 11, "%": 12, "^": 13, "&": 14, "(": 16, ")": 7, "_": 69, "{": 71, "}": 72, "|": 73, ":": 74, "\"": 75, "<": 55, ">": 56, "?": 76, "~": 68,
 		"Power": 26, "VolumeUp": 24, "VolumeDown": 25,
 		",": 55, ".": 56, "-": 69, "=": 70, "[": 71, "]": 72,
 		"\\": 73, ";": 74, "'": 75, "/": 76, "@": 77, "+": 81,
 		"*": 17, "#": 18, "`": 68,
+	}
+	if len(k) >= 2 && k[0] == 'F' {
+		if n, err := strconv.Atoi(k[1:]); err == nil && n >= 1 && n <= 12 {
+			return uint32(130 + n), true
+		}
 	}
 	if v, ok := m[k]; ok {
 		return v, true

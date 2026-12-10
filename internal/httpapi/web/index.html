@@ -82,15 +82,16 @@
             <div class="screen-toolbar">
               <div class="toolbar-group"><button data-action="back" class="tool-btn" title="返回">←</button><button data-action="home" class="tool-btn" title="主页">⌂</button><button data-action="recent" class="tool-btn" title="最近任务">▢</button><button data-panel="notification" class="tool-btn" title="通知栏">☷</button><button data-panel="settings" class="tool-btn" title="快捷设置">⚙</button></div>
               <div class="toolbar-group"><button data-action="volume_down" class="tool-btn" title="音量减">−</button><button data-action="volume_up" class="tool-btn" title="音量加">＋</button><button data-action="power" class="tool-btn" title="电源">⏻</button></div>
-              <div class="toolbar-group"><button id="screen-rotate" class="tool-btn" title="旋转屏幕">↻</button><button id="screen-fullscreen" class="tool-btn" title="全屏">⛶</button><button id="screen-shot" class="tool-btn" title="截图">▧</button></div>
-              <div class="stream-profile-control"><label for="stream-profile">远程画质</label><select id="stream-profile" aria-label="远程画质策略"><option value="auto" selected>自动（局域网高画质 / 外网流畅）</option><option value="smooth">流畅优先</option><option value="balanced">均衡</option><option value="quality">画质优先</option></select></div>
+              <div class="toolbar-group"><button id="screen-rotate" class="tool-btn" title="旋转屏幕">↻</button><button id="screen-fullscreen" class="tool-btn" title="全屏">⛶</button><button id="screen-shot" class="tool-btn" title="截图">▧</button><button id="audio-toggle" class="tool-btn" type="button" title="手机系统音频开关（Android 11+；Android 11 启动时需解锁屏幕）" aria-pressed="false" disabled>♫</button></div>
+              <div class="stream-profile-control"><label for="stream-profile">远程画质</label><select id="stream-profile" aria-label="远程画质策略"><option value="auto" selected>自动（根据网络状态自适应）</option><option value="smooth">流畅优先</option><option value="low">极限省流</option><option value="balanced">均衡</option><option value="quality">画质优先</option></select></div>
             </div>
-            <div class="screen-wrap" id="screen-wrap"><div class="screen-placeholder" id="screen-placeholder"><div class="loader"></div><b>正在启动 scrcpy 视频服务</b><small>首次会自动下载并校验官方 scrcpy-server</small></div><canvas id="screen-canvas" tabindex="0"></canvas><video id="screen-video" playsinline webkit-playsinline muted autoplay preload="auto"></video><div id="screen-input-layer" class="screen-input-layer" aria-label="手机屏幕触控区域"></div><div class="screen-hud"><span id="screen-resolution">等待画面</span><span id="screen-fps">-- FPS</span></div></div>
+            <div class="screen-wrap" id="screen-wrap"><div class="screen-placeholder" id="screen-placeholder"><div class="loader"></div><b>正在启动 scrcpy 视频服务</b><small>正在准备内置 scrcpy-server</small></div><canvas id="screen-canvas" tabindex="0"></canvas><video id="screen-video" playsinline webkit-playsinline muted autoplay preload="auto"></video><div id="screen-input-layer" class="screen-input-layer" aria-label="手机屏幕触控区域"></div><div class="screen-hud"><span id="screen-resolution">等待画面</span><span id="screen-fps">-- FPS</span></div></div>
             <div class="screen-footer"><span><i class="status-dot green"></i> H.264 · WebCodecs / MSE 自动适配</span><span>左键点击 / 按住拖动滑动 · 右键返回 · 中键主页 · 滚轮滚动</span></div>
-            <div class="text-input-row"><input id="device-text" placeholder="输入文本并发送到手机（支持中英文，取决于设备输入法）"><button id="send-text" class="primary">发送文本</button><button id="clipboard-get" class="secondary-button">读手机剪贴板</button><button id="clipboard-set" class="secondary-button">粘贴电脑剪贴板</button></div>
+            <div class="text-input-row recording-row"><button id="record-start" class="primary" type="button">开始录屏</button><button id="record-stop" class="secondary-button" type="button" disabled>停止并合成</button><span id="record-state" class="hint">电脑端录制 scrcpy 视频和系统声音；停止后使用 FFmpeg 合成 MP4</span><a id="record-download" class="secondary-button hidden" href="#">下载录屏</a></div><div id="recording-list" class="file-list"></div>
+            <div class="text-input-row"><input id="device-text" placeholder="输入文本并发送到手机（支持中英文，取决于设备输入法）"><button id="send-text" class="primary">发送文本</button><button id="clipboard-get" class="secondary-button">读手机剪贴板</button><button id="clipboard-set" class="secondary-button">粘贴电脑剪贴板</button><label class="clipboard-auto-label" title="自动同步需要 HTTPS/localhost、浏览器支持 Clipboard API 并允许剪贴板权限"><input id="clipboard-auto" type="checkbox"> 双向自动同步</label></div>
           </div>
           <div class="tools-column">
-            <div class="tool-tabs"><button class="tool-tab active" data-tab="files">文件</button><button class="tool-tab" data-tab="apps">应用</button><button class="tool-tab" data-tab="shell">终端</button></div>
+            <div class="tool-tabs"><button class="tool-tab active" data-tab="files">文件</button><button class="tool-tab" data-tab="apps">应用</button><button class="tool-tab" data-tab="shell">终端</button><button class="tool-tab" data-tab="server">Server</button></div>
             <div class="tool-panel active" id="panel-files">
               <div class="panel-title"><div><b>文件管理</b><small id="file-path">/sdcard</small></div><button id="file-refresh" class="mini-button">⟳</button></div>
               <div class="file-actions"><button id="file-up" class="mini-button">↑ 上级</button><label class="mini-button upload-button">↑ 上传<input id="file-upload" type="file" hidden></label></div>
@@ -105,6 +106,13 @@
               <div id="shell-output" class="shell-output">gomirror Remote Shell
 输入命令开始操作设备。</div>
               <form id="shell-form" class="shell-form"><span>$</span><input id="shell-command" placeholder="pm list packages" autocomplete="off"><button type="submit">执行</button></form>
+            </div>
+            <div class="tool-panel" id="panel-server">
+              <div class="panel-title"><div><b>scrcpy-server 管理</b><small>当前 GoMirror 客户端协议版本必须匹配</small></div><button id="scrcpy-server-refresh" class="mini-button" type="button">⟳</button></div>
+              <div id="scrcpy-server-info" class="panel-empty">正在读取服务端版本…</div>
+              <div class="quick-grid"><button id="scrcpy-server-check" type="button">检查官方更新</button><button id="scrcpy-server-update" type="button" disabled>在线更新</button><button id="scrcpy-server-rollback" type="button">回滚上一版</button><button id="scrcpy-server-reset" type="button">恢复内置版</button></div>
+              <label class="mini-button upload-button">上传自定义 Server<input id="scrcpy-server-upload" type="file" accept=".jar,application/java-archive,application/octet-stream" hidden></label>
+              <div id="scrcpy-server-status" class="hint">自定义文件名必须为 scrcpy-server-v当前协议版本；升级 Go 客户端后才能切换新协议版本。</div>
             </div>
             <div class="quick-actions"><div class="panel-title"><b>快捷操作</b></div><div class="quick-grid"><button data-action="wake">唤醒屏幕</button><button data-action="sleep">关闭屏幕</button><button id="show-touches">显示触点</button><button id="stay-awake">保持亮屏</button></div></div>
           </div>

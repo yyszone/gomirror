@@ -46,7 +46,7 @@ SH
   fi
 done
 
-# 运行 ZIP 不打包 adb、platform-tools 或 scrcpy-server；后两者由用户安装/首次投屏自动下载。
+# 运行 ZIP 不打包 adb/platform-tools、FFmpeg；scrcpy-server 使用内置资源。
 cd "$DIST"
 rm -f "gomirror-v$VERSION.zip"
 zip -qr "gomirror-v$VERSION.zip" "gomirror-v$VERSION"

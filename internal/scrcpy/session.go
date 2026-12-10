@@ -33,6 +33,7 @@ type Config struct {
 // the automatically allocated host port. Closing it releases every resource.
 type Session struct {
 	Video   net.Conn
+	Audio   net.Conn
 	Control net.Conn
 
 	adbPath    string
@@ -118,6 +119,16 @@ func Start(parent context.Context, cfg Config) (*Session, error) {
 		return nil, fmt.Errorf("连接 ADB 视频通道失败：%w%s", err, detail)
 	}
 	s.Video = video
+	// scrcpy opens its sockets in strict order: video, audio, then control.
+	// Even when Android cannot capture audio (for example Android 10), the
+	// audio socket reports a disabled-stream marker and video continues.
+	audio, err := dialForward(sessionCtx, address, s.wait)
+	if err != nil {
+		detail := s.Diagnostics()
+		s.Close()
+		return nil, fmt.Errorf("连接 ADB 音频通道失败：%w%s", err, detail)
+	}
+	s.Audio = audio
 	control, err := dialForward(sessionCtx, address, s.wait)
 	if err != nil {
 		detail := s.Diagnostics()
@@ -131,7 +142,7 @@ func Start(parent context.Context, cfg Config) (*Session, error) {
 func buildServerArgs(cfg Config, scid string) []string {
 	return []string{"-s", cfg.Serial, "shell", "CLASSPATH=" + remoteServerPath,
 		"app_process", "/", "com.genymobile.scrcpy.Server", Version,
-		"scid=" + scid, "log_level=debug", "video=true", "audio=false", "control=true",
+		"scid=" + scid, "log_level=debug", "video=true", "audio=true", "audio_source=output", "audio_codec=opus", "audio_bit_rate=64000", "control=true",
 		"video_codec=h264", "video_bit_rate=" + strconv.Itoa(defaultInt(cfg.BitRate, 6_000_000)),
 		// A short GOP makes MSE/browser decoder recovery practical. With the
 		// default long keyframe interval, losing one reference frame could leave
@@ -226,6 +237,9 @@ func (s *Session) Close() {
 	s.once.Do(func() {
 		if s.Video != nil {
 			_ = s.Video.Close()
+		}
+		if s.Audio != nil {
+			_ = s.Audio.Close()
 		}
 		if s.Control != nil {
 			_ = s.Control.Close()

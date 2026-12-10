@@ -71,10 +71,14 @@ func (c *Controller) send(p []byte) error {
 }
 
 func (c *Controller) Key(action byte, keyCode uint32, metaState uint32) error {
+	return c.KeyRepeat(action, keyCode, 0, metaState)
+}
+
+func (c *Controller) KeyRepeat(action byte, keyCode uint32, repeat uint32, metaState uint32) error {
 	p := make([]byte, 14)
 	p[0], p[1] = controlKeycode, action
 	binary.BigEndian.PutUint32(p[2:6], keyCode)
-	binary.BigEndian.PutUint32(p[6:10], 0)
+	binary.BigEndian.PutUint32(p[6:10], repeat)
 	binary.BigEndian.PutUint32(p[10:14], metaState)
 	return c.send(p)
 }

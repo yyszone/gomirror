@@ -313,3 +313,20 @@ func TestAuthenticatedLogsEndpoint(t *testing.T) {
 		t.Fatal("server startup log should be visible")
 	}
 }
+
+func TestAndroidKeyboardKeyMapping(t *testing.T) {
+	tests := map[string]uint32{
+		"a": 29, "Z": 54, "0": 7, "9": 16,
+		"Enter": 66, "Backspace": 67, "Meta": 117, "CapsLock": 115,
+		"F1": 131, "F12": 142, "!": 8, "?": 76, "{": 71,
+	}
+	for key, want := range tests {
+		got, ok := androidKeyCode(key)
+		if !ok || got != want {
+			t.Errorf("androidKeyCode(%q) = (%d, %t), want (%d, true)", key, got, ok, want)
+		}
+	}
+	if _, ok := androidKeyCode("F13"); ok {
+		t.Fatal("F13 must not be mapped")
+	}
+}

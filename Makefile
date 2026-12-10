@@ -50,7 +50,9 @@ vet:
 
 check: test vet
 
-release: check linux linux-arm32 linux-arm64 windows package source-package
+release: check linux linux-arm32 linux-arm64 windows
+	./scripts/package.sh "$(VERSION)"
+	./scripts/package-source.sh "$(VERSION)"
 
 linux:
 	@mkdir -p $(DIST_DIR)

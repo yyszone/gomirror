@@ -57,6 +57,13 @@ func TestKeyMessage(t *testing.T) {
 	}
 }
 
+func TestKeyRepeatMessage(t *testing.T) {
+	b := capture(t, func(c *Controller) error { return c.KeyRepeat(0, 29, 3, 1) })
+	if len(b) != 14 || binary.BigEndian.Uint32(b[6:10]) != 3 || binary.BigEndian.Uint32(b[10:14]) != 1 {
+		t.Fatalf("bad repeated key packet: %v", b)
+	}
+}
+
 func TestTextUTF8Truncation(t *testing.T) {
 	input := strings.Repeat("中", 200)
 	b := capture(t, func(c *Controller) error { return c.Text(input) })

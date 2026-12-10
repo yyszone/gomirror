@@ -1,4 +1,3 @@
-
 // Package scrcpy manages embedded Android-side scrcpy server binaries.
 //
 // Servers are embedded at build time from assets/scrcpy-server-v*.
@@ -7,14 +6,18 @@
 package scrcpy
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -43,16 +46,26 @@ type embeddedServer struct {
 	data    []byte
 	hash    string
 }
-// ServerInfo describes the selected embedded scrcpy-server resource.
+
+// ServerInfo describes the currently selected scrcpy-server resource.
 type ServerInfo struct {
 	Version string `json:"version"`
 	Path    string `json:"path"`
+	Source  string `json:"source"`
+	SHA256  string `json:"sha256"`
 }
 
-// EnsureServer returns the selected embedded scrcpy-server file.
-//
-// The highest embedded version is selected automatically.
-// A valid cached file is reused; otherwise it is extracted again.
+type OfficialUpdateInfo struct {
+	CurrentVersion string `json:"currentVersion"`
+	LatestVersion  string `json:"latestVersion"`
+	Compatible     bool   `json:"compatible"`
+	AssetURL       string `json:"assetUrl"`
+	SHA256         string `json:"sha256"`
+	Size           int64  `json:"size"`
+}
+
+// EnsureServer returns the selected scrcpy-server file. A compatible custom
+// server takes precedence; otherwise the highest embedded version is extracted.
 func EnsureServer(ctx context.Context, dataDir string) (string, error) {
 	if ctx == nil {
 		return "", errors.New("scrcpy: context 不能为空")
@@ -77,6 +90,13 @@ func EnsureServer(ctx context.Context, dataDir string) (string, error) {
 	cacheDir := filepath.Join(dataDir, "scrcpy")
 	if err := os.MkdirAll(cacheDir, 0755); err != nil {
 		return "", fmt.Errorf("创建 scrcpy 缓存目录失败：%w", err)
+	}
+
+	customPath := filepath.Join(cacheDir, "custom", server.name)
+	if ok, err := verifyJARFile(customPath); err != nil {
+		return "", fmt.Errorf("检查自定义 scrcpy-server 失败：%w", err)
+	} else if ok {
+		return customPath, nil
 	}
 
 	target := filepath.Join(cacheDir, server.name)
@@ -111,16 +131,17 @@ func detectVersion() string {
 }
 
 // GetServerInfo returns information about the highest embedded server.
-func GetServerInfo() (*ServerInfo, error) {
+func GetServerInfo(dataDir string) (*ServerInfo, error) {
 	server, err := loadLatestEmbeddedServer()
 	if err != nil {
 		return nil, err
 	}
-
-	return &ServerInfo{
-		Version: "v" + versionString(server.version),
-		Path:    filepath.ToSlash(filepath.Join(assetDir, server.name)),
-	}, nil
+	customPath := filepath.Join(dataDir, "scrcpy", "custom", server.name)
+	if ok, _ := verifyJARFile(customPath); ok {
+		hash, _ := fileSHA256(customPath)
+		return &ServerInfo{Version: "v" + versionString(server.version), Path: customPath, Source: "custom", SHA256: hash}, nil
+	}
+	return &ServerInfo{Version: "v" + versionString(server.version), Path: filepath.ToSlash(filepath.Join(assetDir, server.name)), Source: "embedded", SHA256: server.hash}, nil
 }
 
 // loadLatestEmbeddedServer scans embedded assets and loads the highest version.
@@ -333,4 +354,226 @@ func installEmbeddedServer(data []byte, target string) error {
 
 	installed = true
 	return nil
+}
+
+type githubRelease struct {
+	TagName string `json:"tag_name"`
+	Assets  []struct {
+		Name   string `json:"name"`
+		Size   int64  `json:"size"`
+		Digest string `json:"digest"`
+		URL    string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+// CheckOfficialUpdate reads GitHub's release metadata. The server binary is
+// considered compatible only when the official release tag matches this
+// Go client's protocol version; scrcpy's wire protocol is not version-stable.
+func CheckOfficialUpdate(ctx context.Context) (*OfficialUpdateInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/Genymobile/scrcpy/releases/latest", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "GoMirror")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("查询官方 scrcpy 发布信息失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
+	}
+	var release githubRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&release); err != nil {
+		return nil, err
+	}
+	info := &OfficialUpdateInfo{CurrentVersion: "v" + Version, LatestVersion: release.TagName, Compatible: strings.TrimPrefix(release.TagName, "v") == Version}
+	for _, asset := range release.Assets {
+		if asset.Name == serverPrefix+strings.TrimPrefix(release.TagName, "v") {
+			info.AssetURL, info.Size = asset.URL, asset.Size
+			if strings.HasPrefix(asset.Digest, "sha256:") {
+				info.SHA256 = strings.TrimPrefix(asset.Digest, "sha256:")
+			}
+			break
+		}
+	}
+	return info, nil
+}
+
+// DownloadOfficialServer downloads only the exact server version supported by
+// this Go client and verifies the SHA-256 digest published by GitHub Releases.
+func DownloadOfficialServer(ctx context.Context, dataDir string) (*ServerInfo, error) {
+	info, err := CheckOfficialUpdate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Compatible {
+		return nil, fmt.Errorf("官方最新版本 %s 与当前 Go 客户端协议版本 %s 不一致；请先升级 GoMirror 客户端，不能单独替换 scrcpy-server", info.LatestVersion, info.CurrentVersion)
+	}
+	if info.AssetURL == "" || len(info.SHA256) != 64 {
+		return nil, errors.New("GitHub 没有提供当前版本的 scrcpy-server 文件或 SHA-256 摘要")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.AssetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "GoMirror")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("下载官方 scrcpy-server 失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("下载官方 scrcpy-server 返回 HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxServerSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data) > maxServerSize {
+		return nil, fmt.Errorf("官方 scrcpy-server 文件大小异常：%d", len(data))
+	}
+	sum := sha256.Sum256(data)
+	actual := hex.EncodeToString(sum[:])
+	if !strings.EqualFold(actual, info.SHA256) {
+		return nil, fmt.Errorf("官方 scrcpy-server SHA-256 校验失败：期望 %s，实际 %s", info.SHA256, actual)
+	}
+	if err := InstallCustomServer(dataDir, serverPrefix+Version, data); err != nil {
+		return nil, err
+	}
+	return GetServerInfo(dataDir)
+}
+
+// InstallCustomServer accepts only a valid JAR matching the protocol version
+// compiled into this client. The previous custom binary is retained for rollback.
+func InstallCustomServer(dataDir, filename string, data []byte) error {
+	filename = filepath.Base(strings.TrimSpace(filename))
+	filename = strings.TrimSuffix(filename, ".jar")
+	if filename != serverPrefix+Version {
+		return fmt.Errorf("自定义 scrcpy-server 版本必须为 %s（当前 Go 客户端协议版本）", serverPrefix+Version)
+	}
+	if len(data) == 0 || len(data) > maxServerSize {
+		return fmt.Errorf("scrcpy-server 大小必须在 1 byte 到 %d bytes 之间", maxServerSize)
+	}
+	if !validJAR(data) {
+		return errors.New("上传文件不是有效的 JAR/ZIP 文件")
+	}
+	customDir := filepath.Join(dataDir, "scrcpy", "custom")
+	if err := os.MkdirAll(customDir, 0755); err != nil {
+		return err
+	}
+	active := filepath.Join(customDir, filename)
+	previous := active + ".previous"
+	if ok, _ := verifyJARFile(active); ok {
+		old, err := os.ReadFile(active)
+		if err != nil {
+			return err
+		}
+		if err := installEmbeddedServer(old, previous); err != nil {
+			return fmt.Errorf("备份旧 scrcpy-server 失败：%w", err)
+		}
+	}
+	if err := installEmbeddedServer(data, active); err != nil {
+		return fmt.Errorf("安装自定义 scrcpy-server 失败：%w", err)
+	}
+	return nil
+}
+
+func RollbackCustomServer(dataDir string) error {
+	server, err := loadLatestEmbeddedServer()
+	if err != nil {
+		return err
+	}
+	active := filepath.Join(dataDir, "scrcpy", "custom", server.name)
+	previous := active + ".previous"
+	ok, err := verifyJARFile(previous)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("没有可回滚的上一版自定义 scrcpy-server")
+	}
+	current, readErr := os.ReadFile(active)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return readErr
+	}
+	if readErr == nil {
+		if err := installEmbeddedServer(current, previous+".swap"); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(active); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(previous, active); err != nil {
+		if current != nil {
+			_ = os.Rename(previous+".swap", active)
+		}
+		return err
+	}
+	if current != nil {
+		if err := os.Rename(previous+".swap", previous); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ResetCustomServer(dataDir string) error {
+	server, err := loadLatestEmbeddedServer()
+	if err != nil {
+		return err
+	}
+	active := filepath.Join(dataDir, "scrcpy", "custom", server.name)
+	for _, path := range []string{active, active + ".previous", active + ".previous.swap"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyJARFile(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return validJAR(data), nil
+}
+
+func validJAR(data []byte) bool {
+	if len(data) < 4 || len(data) > maxServerSize || !bytes.Equal(data[:4], []byte{'P', 'K', 3, 4}) {
+		return false
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil || len(zr.File) == 0 {
+		return false
+	}
+	hasDex, hasManifest := false, false
+	for _, file := range zr.File {
+		switch file.Name {
+		case "classes.dex":
+			hasDex = true
+		case "AndroidManifest.xml":
+			hasManifest = true
+		}
+	}
+	return hasDex && hasManifest
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxServerSize+1)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

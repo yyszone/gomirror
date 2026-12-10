@@ -160,7 +160,7 @@
     padding-top:5px;
     border-top:1px solid rgba(70,91,120,.35);
   }
-
+  .screen-toolbar .stream-profile-control select{width:min(210px,68vw);max-width:100%;height:30px}
 }
 @media (max-width:380px){
   .screen-toolbar{gap:4px;padding:5px}
@@ -168,11 +168,20 @@
   .screen-toolbar .tool-btn{width:29px;height:29px;min-width:29px;flex-basis:29px}
 }
 
-.screen-toolbar .stream-profile-control select{
-      width:9em;
-      min-width:9em;
-      max-width:9em;
-      height:30px;
-      padding-left:5px;
-      padding-right:18px;
-  }
+.recording-delete {
+  color: var(--danger, #e05252);
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  padding: 4px 8px;
+}
+
+.recording-delete:hover {
+  opacity: 0.75;
+}
+
+.recording-delete:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}

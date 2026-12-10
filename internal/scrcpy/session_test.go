@@ -40,6 +40,21 @@ func TestBuildServerArgsUsesForwardTunnel(t *testing.T) {
 	if !found {
 		t.Fatal("scrcpy-server must listen on its abstract socket when used with adb forward")
 	}
+	audioEnabled, audioSource, audioCodec := false, false, false
+	for _, arg := range args {
+		if arg == "audio=true" {
+			audioEnabled = true
+		}
+		if arg == "audio_source=output" {
+			audioSource = true
+		}
+		if arg == "audio_codec=opus" {
+			audioCodec = true
+		}
+	}
+	if !audioEnabled || !audioSource || !audioCodec {
+		t.Fatal("scrcpy audio return must use system output with Opus")
+	}
 	optionsFound := false
 	for _, arg := range args {
 		if arg == "video_codec_options=i-frame-interval=1" {

@@ -21,8 +21,13 @@
     return first >= 0 && first === last ? value.slice(0, last) : value;
   }
   const initialDeviceIP = deviceIPFromPath();
-  const savedProfile = (() => { try { const v = localStorage.getItem('gomirror_stream_profile'); return ['auto','smooth','balanced','quality'].includes(v) ? v : 'auto'; } catch { return 'auto'; } })();
-  const state = { routeIP: initialDeviceIP, routeAutoOpenPending: !!initialDeviceIP, streamProfile: savedProfile, lastRateBytes: 0, devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, receivedFrames: 0, receivedBytes: 0, receivedKeys: 0, fpsAt: 0, fpsTimer: 0, videoFrameCallback: 0, lastClientDiag: 0, controlSeq: 0, lastControlAck: 0, serverVersion: '', lastWaitingDiag: 0, lastPlayingDiag: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false, pendingTouchMove: null, touchMoveRAF: 0, droppedTouchMoves: 0, lastMoveDropDiag: 0, reconnectTimer: 0, reconnectAttempts: 0, manualStop: true };
+  const savedProfile = (() => { try { const v = localStorage.getItem('gomirror_stream_profile'); return ['auto','low','smooth','balanced','quality'].includes(v) ? v : 'auto'; } catch { return 'auto'; } })();
+  const state = { routeIP: initialDeviceIP, routeAutoOpenPending: !!initialDeviceIP, streamProfile: savedProfile, lastRateBytes: 0, devices: [], serial: '', info: null, ws: null, decoder: null, decoderCodec: '', msePlayer: null, decodeMode: 'auto', fpsFrames: 0, receivedFrames: 0, receivedBytes: 0, receivedKeys: 0, fpsAt: 0, fpsTimer: 0, videoFrameCallback: 0, lastClientDiag: 0, controlSeq: 0, lastControlAck: 0, serverVersion: '', lastWaitingDiag: 0, lastPlayingDiag: 0, filePath: '/sdcard', rotation: 0, waitingKey: false, pointer: null, screenWidth: 0, screenHeight: 0, streamStarted: false, streamError: '', heartbeat: 0, adbAvailable: false, adbStatusAt: 0, adbStatus: null, pendingFrame: null, renderScheduled: false, pendingTouchMove: null, touchMoveRAF: 0, droppedTouchMoves: 0, lastMoveDropDiag: 0, reconnectTimer: 0, reconnectAttempts: 0, manualStop: true, clipboardAuto: (()=>{try{return localStorage.getItem('gomirror_clipboard_auto')==='1';}catch{return false;}})(), clipboardPollTimer: 0, clipboardLastPhone: '', clipboardLastComputer: '', clipboardWriteAt: 0, clipboardErrorShown: false, clipboardPolling: false, pressedKeys: new Set(), audioDecoder: null, audioConfig: null, audioContext: null, audioNextTime: 0, audioEnabled: false, audioMode: 'webcodecs', audioSources: new Set(), recordingId: '', recordingSerial: '', recordingPollTimer: 0 };
+  state.audioStats = {
+    packets: 0,
+    bytes: 0,
+    audioGain: null,
+  };
   const canvas = $('#screen-canvas');
   const video = $('#screen-video');
   const inputLayer = $('#screen-input-layer');
@@ -194,7 +199,7 @@
       return `<article class="device-card"><div class="device-card-head"><div class="phone-glyph">▯</div><div class="device-title-wrap"><b title="${esc(title)}">${esc(title)}</b><small>${esc(address)}</small></div><div class="device-status"><i class="status-dot ${dot}"></i>${label}</div></div><div class="device-info"><div><small>系统版本</small><b>${info1}</b></div><div><small>屏幕分辨率</small><b>${info2}</b></div><div><small>设备地址</small><b>${esc(d.ip || d.serial)}</b></div><div><small>电量 / 标识</small><b>${battery || esc(d.transportId ? `transport ${d.transportId}` : d.product || 'ADB')}</b></div></div><div class="device-card-actions"><button class="primary" data-open="${esc(d.serial)}" ${good?'':'disabled'}>${good?'打开投屏控制':'等待设备授权'}</button><button class="mini-button" data-copy="${esc(d.serial)}" title="复制序列号">复制 ID</button></div></article>`;
     }).join('');
     $$('[data-open]').forEach(b => b.addEventListener('click', () => openDevice(b.dataset.open)));
-    $$('[data-copy]').forEach(b => b.addEventListener('click', () => navigator.clipboard?.writeText(b.dataset.copy).then(()=>toast('设备标识已复制','success')).catch(()=>toast(b.dataset.copy))));
+    $$('[data-copy]').forEach(b => b.addEventListener('click', async () => {try{const api=navigator.clipboard;if(!window.isSecureContext||!api||typeof api.writeText!=='function')throw new Error('Clipboard API 不可用');await api.writeText(b.dataset.copy);toast('设备标识已复制','success');}catch{toast(`设备标识：${b.dataset.copy}`);}}));
   }
 
   async function refreshADBStatus(force = false) {
@@ -294,11 +299,11 @@
   if (profileSelect) {
     profileSelect.value = state.streamProfile;
     profileSelect.addEventListener('change', () => {
-      const next = ['auto','smooth','balanced','quality'].includes(profileSelect.value) ? profileSelect.value : 'auto';
+      const next = ['auto','low','smooth','balanced','quality'].includes(profileSelect.value) ? profileSelect.value : 'auto';
       if (next === state.streamProfile) return;
       state.streamProfile = next;
       try { localStorage.setItem('gomirror_stream_profile', next); } catch {}
-      const labels = {auto:'自动（局域网画质优先 / 公网流畅优先）',smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
+      const labels = {auto:'自动（网络自适应）',low:'极限省流',smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
       if (state.serial && state.ws && state.ws.readyState === WebSocket.OPEN) {
         toast(`正在为所有浏览器切换${labels[next]}`);
         $('#screen-placeholder').classList.remove('hidden');
@@ -313,20 +318,52 @@
 
   async function openDevice(serial, options = {}) {
     resetSecureScreenMonitor();
+    stopClipboardPolling();
+    releaseRemoteKeys();
     if (state.ws) stopStream(false);
     clearTimeout(state.reconnectTimer); state.reconnectTimer=0; state.reconnectAttempts=0; state.manualStop=false;
     state.serial = serial; state.streamStarted=false; state.info=null; state.filePath='/sdcard'; state.rotation=0; state.screenWidth=0; state.screenHeight=0;
     const dev = state.devices.find(d => d.serial === serial);
     $('#device-title').textContent = dev?.model || serial;
     $('#device-meta').textContent = [dev?.ip || serial, dev?.android ? `Android ${dev.android}` : '', dev?.resolution || ''].filter(Boolean).join(' · ');
-    $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='正在启动 scrcpy 视频服务'; $('#screen-placeholder small').textContent='首次使用会自动下载并校验官方 scrcpy-server v5.0.1';
+    $('#screen-placeholder').classList.remove('hidden'); $('#screen-placeholder b').textContent='正在启动 scrcpy 视频服务'; $('#screen-placeholder small').textContent='正在准备内置/自定义 scrcpy-server v5.0.1';
     canvas.style.display='none'; video.style.display='none'; inputLayer.style.display='none'; $('#stream-state').innerHTML='<i class="status-dot amber"></i>正在连接';
     setPage('control');
     if (options.syncRoute !== false) syncDeviceURL(serial);
     connectStream(serial);
     loadFiles();
+    loadRecordings();
+    $('#recording-list')?.addEventListener('click', async e => {
+      const button = e.target.closest('[data-recording-id]');
+      if (!button) return;
+
+      const id = button.dataset.recordingId;
+
+      if (!confirm('确定删除这段录屏吗？删除后无法恢复。')) {
+        return;
+      }
+
+      button.disabled = true;
+
+      try {
+        await api('/api/recording/delete', {
+          method: 'POST',
+          body: JSON.stringify({ id })
+        });
+
+        toast('录屏已删除', 'success');
+        await loadRecordings();
+
+      } catch (err) {
+        button.disabled = false;
+        toast(`删除失败：${err.message}`, 'error');
+      }
+    });
+
   }
   function closeDevice(options = {}) {
+    stopClipboardPolling();
+    releaseRemoteKeys();
     stopStream(true);
     state.serial='';
     if (options.syncRoute !== false && location.pathname !== '/') history.pushState({}, '', '/');
@@ -378,6 +415,12 @@
       sendClientDiag('error',message);
       return;
     }
+    // 投屏期间手机扬声器始终静音，Chrome 音频独立控制。
+    mutePhoneMedia(serial).catch(err => {
+      sendClientDiag('warn', `手机媒体静音失败：${err.message}`);
+    });
+
+    const audioButton=$('#audio-toggle');if(audioButton){audioButton.disabled=true;audioButton.title='正在等待手机系统音频通道';}
     const hasWebCodecs = !!(window.isSecureContext && 'VideoDecoder' in window && 'EncodedVideoChunk' in window);
     const MediaSourceAPI = window.ManagedMediaSource || window.MediaSource || window.WebKitMediaSource;
     const hasMSE = !!(MediaSourceAPI && typeof MediaSourceAPI.isTypeSupported === 'function');
@@ -404,19 +447,32 @@
       // Application heartbeat is retained as a fallback. The server also
       // sends protocol-level Ping frames, which are handled below the page JS.
       state.heartbeat=setInterval(()=>{if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping'}));},15000);
+      if(state.clipboardAuto&&!startClipboardPolling()){state.clipboardAuto=false;if(clipboardAutoToggle)clipboardAutoToggle.checked=false;try{localStorage.setItem('gomirror_clipboard_auto','0');}catch{}}
     };
     ws.onmessage=e=>{
       if(state.ws!==ws)return;
-      if(e.data instanceof ArrayBuffer){processVideoPacket(new Uint8Array(e.data));}
+      if(e.data instanceof ArrayBuffer){const packet=new Uint8Array(e.data);if(packet[0]===0x81)processAudioPCM(packet);else if(packet[0]===0x80)processAudioPacket(packet);else processVideoPacket(packet);}
       else if(typeof e.data==='string'){
         try{
           const m=JSON.parse(e.data);
-          if(m.type==='stream-gap'){
+          if(m.type==='audio-config'){
+            const audioButton=$('#audio-toggle');if(audioButton)audioButton.disabled=false;
+            state.audioMode=m.playback==='pcm'?'pcm':'webcodecs';
+            if(state.audioMode==='pcm'){
+              state.audioConfig={codec:'opus',sampleRate:48000,numberOfChannels:2};
+              sendClientDiag('info','系统音频使用服务端 FFmpeg 解码为 PCM，兼容 HTTP Chrome，无需 WebCodecs');
+              if(audioButton)audioButton.title='开启/关闭手机系统声音（服务端 PCM 解码）';
+            }else{
+              configureAudioDecoder(m).catch(err=>{const audioButton=$('#audio-toggle');if(audioButton){audioButton.disabled=true;audioButton.title=`手机音频解码失败：${err.message}`;}sendClientDiag('warn',`手机音频解码初始化失败：${err.message}`);toast(`手机音频不可用：${err.message}`,'error');});
+            }
+          } else if(m.type==='audio-error'){ const audioButton=$('#audio-toggle');if(audioButton){audioButton.disabled=true;audioButton.title=`手机音频通道异常：${m.error||'未知错误'}`;}sendClientDiag('error',`手机音频通道异常：${m.error||'未知错误'}`);toast(`手机音频通道异常：${m.error||'未知错误'}；视频投屏不受影响`,'info');
+          } else if(m.type==='audio-disabled'){ const audioButton=$('#audio-toggle');if(audioButton){audioButton.disabled=true;audioButton.title=m.message||'手机没有提供系统音频流';}sendClientDiag('warn',m.message||'手机没有提供系统音频流；当前仅视频投屏');toast(m.message||'手机没有提供系统音频流；视频投屏不受影响','info');
+          } else if(m.type==='stream-gap'){
             state.waitingKey=true;
             if(state.msePlayer && typeof state.msePlayer.resync==='function')state.msePlayer.resync();
             sendClientDiag('warn','外网链路短时拥塞：已丢弃过期视频帧，等待 H.264 关键帧恢复');
           } else if(m.type==='session-info'){
-            const labels={smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
+            const labels={low:'极限省流',smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
             if(m.shared && state.streamProfile!=='auto' && state.streamProfile!==m.profile){
               state.streamProfile=m.profile; profileSelect.value=m.profile;
               try{localStorage.setItem('gomirror_stream_profile',m.profile);}catch{}
@@ -436,7 +492,7 @@
             $('#screen-placeholder b').textContent='正在同步切换共享画质';
             $('#screen-placeholder small').textContent=m.message||'其他浏览器更改了设备画质，视频流正在重启';
           } else if(m.type==='profile-changed'){
-            const labels={smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
+            const labels={low:'极限省流',smooth:'流畅优先',balanced:'均衡',quality:'画质优先'};
             if(state.streamProfile!=='auto'){
               state.streamProfile=m.profile; profileSelect.value=m.profile;
               try{localStorage.setItem('gomirror_stream_profile',m.profile);}catch{}
@@ -451,8 +507,8 @@
           } else if(m.error){
             state.streamError=m.error;$('#screen-placeholder').classList.remove('hidden');$('#screen-placeholder b').textContent='投屏连接失败';$('#screen-placeholder small').textContent=m.error;toast(m.error,'error');if(!$('#logs-modal').classList.contains('hidden'))loadLogs();
           }
-          if(m.type==='clipboard'){ $('#device-text').value=m.text||''; toast('已读取手机剪贴板','success'); }
-          if(m.type==='clipboard-ack')toast('剪贴板已同步到手机','success');
+          if(m.type==='clipboard'){ handlePhoneClipboard(String(m.text||'')); }
+          if(m.type==='clipboard-ack'){ if(!state.clipboardAuto)toast('剪贴板已同步到手机','success'); }
         }catch{}
       }
     };
@@ -463,11 +519,19 @@
       $('#screen-placeholder small').textContent='WebSocket 网络连接异常，正在等待关闭事件并尝试恢复。';
     };
     ws.onclose=e=>{
-      clearInterval(state.heartbeat);clearTimeout(stableTimer);
+      clearInterval(state.heartbeat);clearTimeout(stableTimer);stopClipboardPolling();
       if(state.ws!==ws)return;
       sendClientDiag('warn', `浏览器 WebSocket 关闭：code=${e.code} reason=${e.reason||'(空)'} clean=${e.wasClean}`);
-      state.ws=null;
-      state.streamStarted=false;
+      
+      state.ws = null;
+      state.streamStarted = false;
+      state.audioEnabled = false;
+
+      // 网络断开也保持手机静音。
+      mutePhoneMedia(serial).catch(err => {
+        sendClientDiag('warn', `断开时手机静音失败：${err.message}`);
+      });
+      const audioButton=$('#audio-toggle');if(audioButton){audioButton.textContent='♫';audioButton.setAttribute('aria-pressed','false');}
       closeDecoder();
       canvas.style.display='none';video.style.display='none';inputLayer.style.display='none';
       $('#screen-fps').textContent='0 FPS';
@@ -488,8 +552,228 @@
     state.fpsFrames=0; state.receivedFrames=0; state.receivedBytes=0; state.receivedKeys=0; state.lastRateBytes=0; state.fpsAt=performance.now(); clearInterval(state.fpsTimer);
     state.fpsTimer=setInterval(()=>{const now=performance.now();const secs=(now-state.fpsAt)/1000;const rendered=secs>0?Math.round(state.fpsFrames/secs):0;const received=secs>0?Math.round(state.receivedFrames/secs):0;const rate=secs>0?Math.max(0,state.receivedBytes-state.lastRateBytes)/secs/1024:0;const rateText=rate>=1024?`${(rate/1024).toFixed(2)} MB/s`:`${Math.round(rate)} KB/s`;$('#screen-fps').textContent=state.decodeMode==='mse'?`${rendered} 显示 / ${received} 收到 FPS · ${rateText}`:`${rendered} FPS · ${rateText}`;state.fpsFrames=0;state.receivedFrames=0;state.lastRateBytes=state.receivedBytes;state.fpsAt=now;},1000);
   }
+  function closeAudioDecoder(clearConfig=true) {
+    try { state.audioDecoder?.close(); } catch {}
+    state.audioDecoder=null; if(clearConfig)state.audioConfig=null; state.audioNextTime=0;
+    for(const source of state.audioSources){try{source.stop();}catch{}}
+    state.audioSources.clear();
+  }
+  async function configureAudioDecoder(message) {
+    if(!window.isSecureContext) throw new Error(`当前地址 ${location.protocol}//${location.host} 不是安全上下文；WebCodecs 需要 HTTPS。服务端 FFmpeg PCM 模式未启用`);
+    if(!('AudioDecoder' in window) || !('EncodedAudioChunk' in window)) throw new Error('Chrome 未暴露 WebCodecs AudioDecoder');
+    const raw=Uint8Array.from(atob(String(message.data||'')),c=>c.charCodeAt(0));
+    if(raw.length<19 || String.fromCharCode(...raw.subarray(0,8))!=='OpusHead') throw new Error('Opus 音频配置头无效');
+    const channels=Math.max(1,Math.min(2,raw[9]||2));
+    state.audioConfig={codec:'opus',sampleRate:48000,numberOfChannels:channels,description:raw};
+    if(!state.audioEnabled)return;
+    try{state.audioDecoder?.close();}catch{}
+    const cfg={codec:'opus',sampleRate:48000,numberOfChannels:channels};
+    const support=await AudioDecoder.isConfigSupported(cfg);
+    if(!support.supported)throw new Error('浏览器不支持当前 Opus 音频配置');
+    state.audioDecoder=new AudioDecoder({
+      output:audio=>{
+        try{
+          if(!state.audioEnabled||!state.audioContext||state.audioContext.state!=='running'){audio.close();return;}
+          const frames=audio.numberOfFrames, channels=audio.numberOfChannels;
+          const buffer=state.audioContext.createBuffer(channels,frames,audio.sampleRate);
+          for(let ch=0;ch<channels;ch++){const plane=new Float32Array(frames);audio.copyTo(plane,{planeIndex:ch,format:'f32-planar'});buffer.copyToChannel(plane,ch);}
+          const source=state.audioContext.createBufferSource();source.buffer=buffer;source.connect(state.audioGain || state.audioContext.destination);
+          const now=state.audioContext.currentTime;
+          if(state.audioNextTime<now+0.025)state.audioNextTime=now+0.04;
+          source.start(state.audioNextTime);state.audioNextTime+=buffer.duration;
+          state.audioSources.add(source);source.onended=()=>{state.audioSources.delete(source);try{source.disconnect();}catch{}};
+        }catch(err){sendClientDiag('warn',`播放手机音频帧失败：${err.message}`);}finally{audio.close();}
+      },
+      error:err=>sendClientDiag('warn',`手机音频解码错误：${err.message}`)
+    });
+    state.audioDecoder.configure(support.config);
+    sendClientDiag('info',`手机 Opus 音频解码已配置，声道=${channels}，采样率=48000Hz`);
+  }
+  function processAudioPacket(packet){
+    if(!state.audioEnabled||!state.audioDecoder||state.audioDecoder.state!=='configured')return;
+    const dv=new DataView(packet.buffer,packet.byteOffset,packet.byteLength);
+    const pts=dv.getUint32(1,false)*4294967296+dv.getUint32(5,false);
+    const size=dv.getUint32(9,false);if(!size||size>packet.length-13)return;
+    if(state.audioDecoder.decodeQueueSize>24)return;
+    try{state.audioDecoder.decode(new EncodedAudioChunk({type:'key',timestamp:Number.isFinite(pts)?pts:0,data:packet.subarray(13,13+size)}));}
+    catch(err){sendClientDiag('warn',`提交 Opus 音频包失败：${err.message}`);}
+  }
+  function processAudioPCM(packet) {
+    if (!state.audioEnabled || !state.audioContext ||
+        state.audioContext.state !== 'running') return;
+
+    if (packet.length < 13) return;
+
+    const dv = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+    const size = dv.getUint32(9, false);
+
+    if (!size || size > packet.length - 13 || size < 4) return;
+
+    const bytes = packet.subarray(13, 13 + size);
+    state.audioStats.packets++;
+    state.audioStats.bytes += size;
+
+    if (state.audioStats.packets === 1) {
+      sendClientDiag('info', `首次收到 PCM 音频数据：${size} bytes`);
+    }
+    const frames = Math.floor(bytes.byteLength / 4);
+    if (!frames) return;
+
+    try {
+      // 不能用 Int16Array(bytes.buffer, bytes.byteOffset, ...)
+      // PCM 负载从整个 WebSocket 包的偏移 13 开始，偏移不满足 2 字节对齐。
+      // DataView 可以安全读取任意字节偏移的数据。
+      const pcm = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength
+      );
+
+      const buffer = state.audioContext.createBuffer(2, frames, 48000);
+      const left = buffer.getChannelData(0);
+      const right = buffer.getChannelData(1);
+
+      for (let i = 0; i < frames; i++) {
+        const offset = i * 4;
+        left[i] = pcm.getInt16(offset, true) / 32768;
+        right[i] = pcm.getInt16(offset + 2, true) / 32768;
+      }
+
+      const source = state.audioContext.createBufferSource();
+      source.buffer = buffer;
+      source.connect(state.audioGain || state.audioContext.destination);
+
+      const now = state.audioContext.currentTime;
+      if (state.audioNextTime < now + 0.025) {
+        state.audioNextTime = now + 0.04;
+      }
+
+      source.start(state.audioNextTime);
+      state.audioNextTime += buffer.duration;
+
+      state.audioSources.add(source);
+      source.onended = () => {
+        state.audioSources.delete(source);
+        try {
+          source.disconnect();
+        } catch {}
+      };
+    } catch (err) {
+      sendClientDiag('error', `PCM 音频播放失败：${err.message}`);
+    }
+  }
+  const audioToggle = $('#audio-toggle');
+
+  if (audioToggle) {
+    audioToggle.addEventListener('click', async () => {
+      try {
+        if (!state.audioContext) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) throw new Error('浏览器不支持 Web Audio');
+          state.audioContext = new Ctx({ latencyHint: 'interactive' });
+          // 创建统一音量输出节点，PCM 和 WebCodecs 共用。
+          state.audioGain = state.audioContext.createGain();
+          state.audioGain.gain.value = 1.5;
+          state.audioGain.connect(state.audioContext.destination);
+
+        }
+
+        if (!state.audioEnabled) {
+          // 必须先在用户点击手势中解锁浏览器音频输出。
+          await state.audioContext.resume();
+          // 确保手机扬声器静音，但不影响 scrcpy 音频采集。
+          // 手机扬声器静音失败不应该阻止电脑播放声音。
+            try {
+              await setPhoneMediaVolume();
+            } catch (err) {
+              sendClientDiag('warn', `自动设置手机媒体音量失败：${err.message}`);
+            }
+
+          if (state.audioContext.state !== 'running') {
+            throw new Error('浏览器音频上下文没有进入 running 状态');
+          }
+
+          state.audioNextTime = 0;
+          state.audioEnabled = true;
+
+          if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+            state.ws.send(JSON.stringify({
+              type: 'audio-playback',
+              enabled: true
+            }));
+          }
+
+          if (
+            state.audioConfig &&
+            state.audioMode === 'webcodecs' &&
+            state.audioConfig.description
+          ) {
+            await configureAudioDecoder({
+              data: btoa(String.fromCharCode(...state.audioConfig.description))
+            });
+          }
+
+          audioToggle.textContent = '♫✓';
+          audioToggle.title = '关闭手机声音';
+          audioToggle.setAttribute('aria-pressed', 'true');
+
+          toast('浏览器音频已解锁，正在等待手机音频数据', 'info');
+
+          // 3 秒后检查是否真的收到音频，而不是仅检查按钮状态。
+          setTimeout(() => {
+            if (!state.audioEnabled) return;
+
+            if (!state.audioStats || state.audioStats.packets === 0) {
+              sendClientDiag(
+                'warn',
+                '声音已开启但 3 秒内没有收到音频数据。请检查手机音频通道、服务端 FFmpeg 解码日志和 WebSocket 音频队列。'
+              );
+            } else {
+              sendClientDiag(
+                'info',
+                `已收到手机音频：${state.audioStats.packets} 包，${(state.audioStats.bytes / 1024).toFixed(1)} KiB`
+              );
+            }
+          }, 3000);
+
+        } else {
+          state.audioEnabled = false;
+
+          if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+            state.ws.send(JSON.stringify({
+              type: 'audio-playback',
+              enabled: false
+            }));
+          }
+
+          await state.audioContext.suspend();
+          closeAudioDecoder(false);
+
+          audioToggle.textContent = '♫';
+          audioToggle.title = '开启手机声音';
+          audioToggle.setAttribute('aria-pressed', 'false');
+        }
+      } catch (err) {
+        state.audioEnabled = false;
+
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          state.ws.send(JSON.stringify({
+            type: 'audio-playback',
+            enabled: false
+          }));
+        }
+
+        audioToggle.textContent = '♫';
+        audioToggle.setAttribute('aria-pressed', 'false');
+
+        sendClientDiag('error', `开启手机声音失败：${err.message}`);
+        toast(`开启手机声音失败：${err.message}`, 'error');
+      }
+    });
+  }
   function closeDecoder() {
     resetSecureScreenMonitor();
+    closeAudioDecoder();
     try { state.decoder?.close(); } catch {}
     state.decoder=null; state.decoderCodec=''; state.waitingKey=false; state.pointer=null; inputLayer.style.display='none'; canvas.style.display='none';
     if(state.videoFrameCallback && video.cancelVideoFrameCallback){try{video.cancelVideoFrameCallback(state.videoFrameCallback);}catch{}}
@@ -650,6 +934,7 @@
   }
   async function processVideoPacket(packet) {
     if(packet.length<13)return;
+    if(packet[0]&0x80){processAudioPacket(packet);return;}
     const flags=packet[0], config=(flags&1)!==0, key=(flags&2)!==0, session=(flags&4)!==0;
     const dv=new DataView(packet.buffer,packet.byteOffset,packet.byteLength);
     const timestamp=dv.getUint32(1,false)*4294967296+dv.getUint32(5,false);const size=dv.getUint32(9,false);
@@ -686,8 +971,53 @@
   });
   window.addEventListener('pageshow',()=>{if(state.msePlayer && video.paused)video.play().catch(()=>{});});
 
-  function stopStream(clearSerial=true) { state.manualStop=true; clearTimeout(state.reconnectTimer); state.reconnectTimer=0; inputLayer.style.display='none'; state.streamStarted=false; state.pointer=null; state.pendingTouchMove=null; if(state.touchMoveRAF){cancelAnimationFrame(state.touchMoveRAF);state.touchMoveRAF=0;} clearInterval(state.heartbeat); if(state.ws){const w=state.ws;state.ws=null;try{w.close(1000,'user closed');}catch{}}closeDecoder();clearInterval(state.fpsTimer);$('#screen-placeholder').classList.remove('hidden');canvas.style.display='none';video.style.display='none';video.onplaying=null;if(clearSerial)state.serial=''; }
+  function stopStream(clearSerial = true) {
+    state.manualStop = true;
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = 0;
 
+    // 必须在清空 serial 之前执行。
+    mutePhoneMedia(state.serial).catch(() => {});
+
+    inputLayer.style.display = 'none';
+    state.streamStarted = false;
+    state.pointer = null;
+    state.pendingTouchMove = null;
+
+    if (state.touchMoveRAF) {
+      cancelAnimationFrame(state.touchMoveRAF);
+      state.touchMoveRAF = 0;
+    }
+
+    clearInterval(state.heartbeat);
+
+    if (state.ws) {
+      const w = state.ws;
+      state.ws = null;
+      try {
+        w.close(1000, 'user closed');
+      } catch {}
+    }
+
+    state.audioEnabled = false;
+
+    const audioButton = $('#audio-toggle');
+    if (audioButton) {
+      audioButton.textContent = '♫';
+      audioButton.title = '开启手机声音';
+      audioButton.setAttribute('aria-pressed', 'false');
+    }
+
+    closeDecoder();
+    clearInterval(state.fpsTimer);
+
+    $('#screen-placeholder').classList.remove('hidden');
+    canvas.style.display = 'none';
+    video.style.display = 'none';
+    video.onplaying = null;
+
+    if (clearSerial) state.serial = '';
+  }
   function sendControl(command) {
     if(!state.ws || state.ws.readyState!==WebSocket.OPEN){toast('控制通道尚未连接','error');sendClientDiag('error','尝试发送控制命令时 WebSocket 未连接');return false;}
     // Do not let a burst of high-frequency pointermove JSON messages build up
@@ -712,6 +1042,31 @@
     if(action==='key'){sendControl({type:'key',action:'down',key:extra.key});sendControl({type:'key',action:'up',key:extra.key});return;}
     try { await api('/api/control',{method:'POST',body:JSON.stringify({serial:state.serial,action,...extra})}); } catch(e){toast(e.message,'error');}
   }
+    // 只静音手机扬声器，不关闭 scrcpy 音频采集。
+  async function mutePhoneMedia(serial = state.serial) {
+    if (!serial) return;
+
+    await api('/api/control', {
+      method: 'POST',
+      body: JSON.stringify({
+        serial,
+        action: 'media_mute'
+      })
+    });
+  }
+  // 自动设置手机媒体音量，默认 10 格。
+  async function setPhoneMediaVolume(serial = state.serial) {
+    if (!serial) return;
+
+    await api('/api/control', {
+      method: 'POST',
+      body: JSON.stringify({
+        serial,
+        action: 'media_volume'
+      })
+    });
+  }
+
   $$('[data-action]').forEach(b=>b.addEventListener('click',()=>control(b.dataset.action)));
   $$('[data-panel]').forEach(b=>b.addEventListener('click',()=>sendControl({type:'panel',action:b.dataset.panel})));
   $('#screen-wrap').addEventListener('dblclick',()=>$('#screen-fullscreen').click());
@@ -720,8 +1075,179 @@
   $('#screen-shot').addEventListener('click',async()=>{try{const res=await fetch(`/api/screenshot?serial=${encodeURIComponent(state.serial)}`,{credentials:'same-origin'});if(!res.ok)throw new Error(await res.text());const blob=await res.blob();downloadBlob(blob,`screenshot-${Date.now()}.png`);toast('截图已保存','success');}catch(e){toast(e.message,'error');}});
   $('#send-text').addEventListener('click',async()=>{const input=$('#device-text');if(!input.value)return;await control('text',{text:input.value});input.value='';});
   $('#device-text').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('#send-text').click();}});
+  $('#record-start').addEventListener('click',async()=>{
+    if(!state.serial){toast('请先连接手机','error');return;}
+    const start=$('#record-start'),stop=$('#record-stop'),status=$('#record-state'),download=$('#record-download');
+    start.disabled=true;download.classList.add('hidden');status.textContent='正在启动手机端录屏…';
+    try{
+      const result=await api('/api/recording/start',{method:'POST',body:JSON.stringify({serial:state.serial})});
+      state.recordingId=result.id;state.recordingSerial=state.serial;
+      stop.disabled=false;status.textContent=result.message||'正在录制 scrcpy 音视频流';
+      clearInterval(state.recordingPollTimer);state.recordingPollTimer=setInterval(pollRecordingStatus,2000);
+      pollRecordingStatus();
+    }catch(err){start.disabled=false;status.textContent=err.message;sendClientDiag('error',`启动录屏失败：${err.message}`);toast(err.message,'error');}
+  });
+  $('#record-stop').addEventListener('click',async()=>{
+    if(!state.recordingSerial)return;
+    const stop=$('#record-stop'),status=$('#record-state');stop.disabled=true;status.textContent='正在停止手机录屏并拉取 MP4…';
+    try{const result=await api('/api/recording/stop',{method:'POST',body:JSON.stringify({serial:state.recordingSerial})});status.textContent=result.message||'电脑端正在合成 MP4';}
+    catch(err){stop.disabled=false;status.textContent=err.message;sendClientDiag('error',`停止/合成录屏失败：${err.message}`);toast(err.message,'error');}
+  });
+  async function loadRecordings() {
+  const box = $('#recording-list');
+  if (!box) return;
+
+  try {
+    const result = await api('/api/recording/list');
+    const items = result.items || [];
+
+    box.innerHTML = items.slice(0, 8).map(item => `
+      <div class="file-row">
+        <div class="file-icon">▶</div>
+
+        <div class="file-name">
+          <b>${esc(item.name)}</b>
+          <small>
+            ${esc(item.serial)}
+            · ${(item.size / 1024 / 1024).toFixed(1)} MiB
+            · ${new Date(item.createdAt).toLocaleString()}
+          </small>
+        </div>
+
+        <a class="file-action"
+           href="/api/recording/download?id=${encodeURIComponent(item.id)}">
+          下载
+        </a>
+
+        <button
+          type="button"
+          class="file-action recording-delete"
+          data-recording-id="${esc(item.id)}">
+          删除
+        </button>
+      </div>
+    `).join('') || '<div class="panel-empty">暂无已保存录屏</div>';
+
+  } catch (err) {
+    box.innerHTML = `<div class="panel-empty">录屏列表读取失败：${esc(err.message)}</div>`;
+  }
+}
+  async function pollRecordingStatus(){
+    if(!state.recordingId)return;
+    try{
+        const result=await api(`/api/recording/status?id=${encodeURIComponent(state.recordingId)}`);
+        if(result.state==='failed'){clearInterval(state.recordingPollTimer);state.recordingPollTimer=0;$('#record-start').disabled=false;$('#record-stop').disabled=true;$('#record-state').textContent=`录屏失败：${result.error||'未知错误'}`;toast('录屏失败，详细信息已写入服务端日志','error');return;}
+        if (result.state === 'recording') {
+              $('#record-state').textContent =
+                '手机正在录屏（Android screenrecord，最长 180 秒）';
+              return;
+            }
+
+            if (result.state === 'stopping') {
+              $('#record-state').textContent =
+                '手机正在结束录屏，电脑正在通过 ADB 拉取 MP4…';
+              return;
+          }
+      if(result.state==='not_found'){clearInterval(state.recordingPollTimer);state.recordingPollTimer=0;$('#record-start').disabled=false;$('#record-stop').disabled=true;$('#record-state').textContent='录屏任务不存在或已结束，可以重新开始';return;}
+      if(result.state==='completed'&&result.file){
+        clearInterval(state.recordingPollTimer);state.recordingPollTimer=0;
+        $('#record-start').disabled=false;$('#record-stop').disabled=true;
+        $('#record-state').textContent =
+          `手机录屏完成：${(result.file.size / 1024 / 1024).toFixed(1)} MiB · 已通过 ADB 拉取到电脑`;
+        const link=$('#record-download');link.href=`/api/recording/download?id=${encodeURIComponent(state.recordingId)}`;link.classList.remove('hidden');
+        toast('手机录屏完成，MP4 已保存到电脑', 'success');
+        loadRecordings();
+      }
+    }catch(err){
+      $('#record-state').textContent=`录屏状态查询失败：${err.message}`;sendClientDiag('error',`录屏状态查询失败：${err.message}`);
+    }
+  }
   $('#clipboard-get').addEventListener('click',()=>sendControl({type:'clipboard-get'}));
-  $('#clipboard-set').addEventListener('click',async()=>{try{const text=await navigator.clipboard.readText();sendControl({type:'clipboard-set',text});}catch(e){toast(`读取电脑剪贴板失败：${e.message||'请确认浏览器剪贴板权限'}`,'error');}});
+
+  // Ctrl+V uses the browser's native paste event. Unlike navigator.clipboard,
+  // a user-initiated paste event can expose clipboardData on ordinary HTTP LAN
+  // pages and does not require Clipboard API read permission.
+  const pasteCapture=document.createElement('textarea');
+  pasteCapture.setAttribute('aria-hidden','true');pasteCapture.setAttribute('tabindex','-1');
+  pasteCapture.autocomplete='off';pasteCapture.spellcheck=false;
+  pasteCapture.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+  document.body.appendChild(pasteCapture);
+  let pendingNativePaste=false,pasteReturnFocus=null;
+  function beginNativePaste(){pendingNativePaste=true;pasteReturnFocus=document.activeElement;pasteCapture.value='';pasteCapture.focus({preventScroll:true});}
+  document.addEventListener('paste',e=>{
+    if(!pendingNativePaste)return;
+    const text=e.clipboardData?.getData('text/plain')||pasteCapture.value||'';
+    e.preventDefault();pendingNativePaste=false;
+    if(text)sendComputerClipboard(text,true,true,true);else toast('剪贴板没有可粘贴的文本','info');
+    const target=pasteReturnFocus;pasteReturnFocus=null;
+    if(target&&target!==document.body&&typeof target.focus==='function')target.focus({preventScroll:true});
+  },true);
+  function clipboardAPI(){try{return typeof navigator!=='undefined'?navigator.clipboard:undefined;}catch{return undefined;}}
+  async function readComputerClipboardText(manualFallback=false){
+    const api=clipboardAPI();
+    if(window.isSecureContext&&api&&typeof api.readText==='function')return await api.readText();
+    if(!manualFallback)throw new Error(!window.isSecureContext?'当前页面不是 HTTPS/localhost 安全上下文':'浏览器未开放 Clipboard API');
+    beginNativePaste();toast('请现在按 Ctrl+V，将电脑剪贴板内容粘贴到手机','info');return '';
+  }
+  $('#clipboard-set').addEventListener('click',async()=>{
+    try{const api=clipboardAPI();if(window.isSecureContext&&api&&typeof api.readText==='function'){const text=await api.readText();if(!text){toast('电脑剪贴板为空','info');return;}sendComputerClipboard(text,true,true,true);}
+    else{beginNativePaste();toast('请现在按 Ctrl+V，将电脑剪贴板内容粘贴到手机','info');}}
+    catch(e){beginNativePaste();toast('浏览器拒绝读取剪贴板，请再按一次 Ctrl+V','info');sendClientDiag('warn',`Clipboard API 读取失败，已切换原生 paste 事件：${e.message}`);}
+  });
+
+  async function writeComputerClipboardText(text){const api=clipboardAPI();if(!window.isSecureContext||!api||typeof api.writeText!=='function')throw new Error('当前页面不是安全上下文，或浏览器未开放 Clipboard API');return api.writeText(text);}
+  function clipboardUnavailableReason(){const api=clipboardAPI();if(!window.isSecureContext)return `当前地址 ${location.protocol}//${location.host} 是 HTTP 非安全上下文；自动同步需要 HTTPS 或 localhost`;if(!api)return 'Chrome 未开放 navigator.clipboard，请检查站点权限';if(typeof api.readText!=='function'||typeof api.writeText!=='function')return 'Chrome Clipboard API 缺少 readText/writeText 方法';return ''; }
+  function clipboardAvailable(){return !clipboardUnavailableReason();}
+  function sendComputerClipboard(text, showMessage=false, force=false, paste=false){
+    text=String(text||'');
+    if(!text)return false;
+    if(!force&&(text===state.clipboardLastPhone || text===state.clipboardLastComputer))return false;
+    const ok=sendControl({type:'clipboard-set',text,paste});
+    if(ok){state.clipboardLastComputer=text;if(showMessage&&!state.clipboardAuto)toast('已将电脑剪贴板粘贴到手机','success');}
+    return ok;
+  }
+  async function handlePhoneClipboard(text){
+    $('#device-text').value=text;
+    if(text===state.clipboardLastPhone)return;
+    state.clipboardLastPhone=text;
+    state.clipboardLastComputer=text;
+    if(!state.clipboardAuto)return;
+    if(!clipboardAvailable()){if(!state.clipboardErrorShown){state.clipboardErrorShown=true;toast(`无法自动写入电脑剪贴板：${clipboardUnavailableReason()}。手机剪贴板内容仍显示在输入框，可手动复制。`,'info');}return;}
+    try{await writeComputerClipboardText(text);state.clipboardWriteAt=Date.now();}
+    catch(e){sendClientDiag('warn',`浏览器写入电脑剪贴板失败：${e.message}`);if(!state.clipboardErrorShown){state.clipboardErrorShown=true;toast('浏览器拒绝写入电脑剪贴板；请检查站点剪贴板权限','error');}}
+  }
+  async function pollComputerClipboard(){
+    if(!state.clipboardAuto||state.clipboardPolling||document.hidden||!state.serial||!state.ws||state.ws.readyState!==WebSocket.OPEN||!clipboardAvailable())return;
+    state.clipboardPolling=true;
+    try{const text=await readComputerClipboardText(false);if(text!==state.clipboardLastComputer&&text!==state.clipboardLastPhone){sendComputerClipboard(text);}}
+    catch(e){if(!state.clipboardErrorShown){state.clipboardErrorShown=true;toast('自动读取电脑剪贴板被浏览器阻止，请允许剪贴板读取权限或使用 Ctrl+V','error');}}
+    finally{state.clipboardPolling=false;}
+  }
+  function stopClipboardPolling(){clearInterval(state.clipboardPollTimer);state.clipboardPollTimer=0;}
+  function startClipboardPolling(){
+    stopClipboardPolling();
+    if(!state.clipboardAuto)return;
+    if(!clipboardAvailable()){toast(`自动剪贴板同步不可用：${clipboardUnavailableReason()}。但 Ctrl+V 手动粘贴到手机仍可使用。`,'info');return false;}
+    // The checkbox click grants a user activation. Prefer the latest phone
+    // clipboard already received; otherwise seed the phone from the PC once.
+    if(state.ws&&state.ws.readyState===WebSocket.OPEN){
+      if(state.clipboardLastPhone){writeComputerClipboardText(state.clipboardLastPhone).catch(err=>sendClientDiag('warn',`自动写入电脑剪贴板失败：${err.message}`));state.clipboardLastComputer=state.clipboardLastPhone;}
+      else readComputerClipboardText(false).then(text=>{if(text){state.clipboardLastComputer='';sendComputerClipboard(text);}}).catch(err=>{sendClientDiag('warn',`自动读取电脑剪贴板失败：${err.message}`);});
+    }
+    state.clipboardPollTimer=setInterval(pollComputerClipboard,2000);
+    return true;
+  }
+  const clipboardAutoToggle=$('#clipboard-auto');
+  if(clipboardAutoToggle){clipboardAutoToggle.checked=state.clipboardAuto;clipboardAutoToggle.addEventListener('change',()=>{
+    state.clipboardAuto=clipboardAutoToggle.checked;
+    try{localStorage.setItem('gomirror_clipboard_auto',state.clipboardAuto?'1':'0');}catch{}
+    state.clipboardErrorShown=false;
+    if(state.clipboardAuto){
+      if(startClipboardPolling())toast('已开启双向自动剪贴板同步','success');
+      else{state.clipboardAuto=false;clipboardAutoToggle.checked=false;try{localStorage.setItem('gomirror_clipboard_auto','0');}catch{}}
+    }else{stopClipboardPolling();toast('已关闭自动剪贴板同步','info');}
+  });}
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stopClipboardPolling();else if(state.clipboardAuto&&!startClipboardPolling()){state.clipboardAuto=false;if(clipboardAutoToggle)clipboardAutoToggle.checked=false;try{localStorage.setItem('gomirror_clipboard_auto','0');}catch{}}});
   $('#show-touches').addEventListener('click',e=>{const enabled=e.currentTarget.dataset.enabled!=='1';e.currentTarget.dataset.enabled=enabled?'1':'0';e.currentTarget.textContent=enabled?'隐藏触点':'显示触点';control('show_touches',{enabled});});
   $('#stay-awake').addEventListener('click',e=>{const enabled=e.currentTarget.dataset.enabled!=='1';e.currentTarget.dataset.enabled=enabled?'1':'0';e.currentTarget.textContent=enabled?'取消保持亮屏':'保持亮屏';control('stay_awake',{enabled});});
 
@@ -828,11 +1354,47 @@
     inputLayer.addEventListener('touchend',endTouch,{passive:false});
     inputLayer.addEventListener('touchcancel',endTouch,{passive:false});
   }
-  document.addEventListener('keydown',e=>{if(!state.serial||!$('#control-page').classList.contains('active-page'))return;const active=document.activeElement;if(active&&['INPUT','TEXTAREA','BUTTON'].includes(active.tagName)&&active!==canvas)return;if(e.metaKey && !['c','v','x','a','z'].includes(e.key.toLowerCase()))return;if(e.altKey&&!e.ctrlKey)return;const ignore=['F5','F12'];if(ignore.includes(e.key))return;if(isRemoteKey(e.key)){e.preventDefault();sendControl({type:'key',action:'down',key:e.key,metaState:(e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0)});}});
-  document.addEventListener('keyup',e=>{if(!state.serial||!$('#control-page').classList.contains('active-page'))return;const active=document.activeElement;if(active&&['INPUT','TEXTAREA','BUTTON'].includes(active.tagName)&&active!==canvas)return;if(e.metaKey && !['c','v','x','a','z'].includes(e.key.toLowerCase()))return;if(e.altKey&&!e.ctrlKey)return;if(isRemoteKey(e.key)){e.preventDefault();sendControl({type:'key',action:'up',key:e.key,metaState:(e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0)});}});
-  function isRemoteKey(k){return ['Enter','Backspace','Escape','Tab',' ','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown','Delete','Shift','Control','Alt'].includes(k)||k.length===1;}
+  function remoteKeyTarget(){
+    if(!state.serial||!$('#control-page').classList.contains('active-page'))return false;
+    const active=document.activeElement;
+    return !(active&&(['INPUT','TEXTAREA','SELECT'].includes(active.tagName)||active.isContentEditable)&&active!==canvas);
+  }
+  function remoteMetaState(e){return (e.shiftKey?1:0)|(e.altKey?2:0)|(e.ctrlKey?4096:0)|(e.metaKey?65536:0);}
+  document.addEventListener('keydown',async e=>{
+    if(!remoteKeyTarget())return;
+    const keyLower=String(e.key||'').toLowerCase();
+    if((e.ctrlKey||e.metaKey)&&keyLower==='v'){
+      beginNativePaste();
+      // Do not preventDefault: let Chrome dispatch its native paste event.
+      return;
+    }
+    if(e.metaKey&&!['meta','c','x','a','z'].includes(keyLower))return;
+    if(e.altKey&&!e.ctrlKey&&!['Alt','AltGraph'].includes(e.key))return;
+    if(['F5','F12'].includes(e.key))return;
+    if(isRemoteKey(e.key)){
+      e.preventDefault();
+      if(state.pressedKeys.has(e.key)){
+        if(e.repeat)sendControl({type:'key',action:'down',key:e.key,repeat:1,metaState:remoteMetaState(e)});
+        return;
+      }
+      state.pressedKeys.add(e.key);
+      sendControl({type:'key',action:'down',key:e.key,repeat:0,metaState:remoteMetaState(e)});
+    }
+  },true);
+  document.addEventListener('keyup',e=>{
+    if(!state.serial||!$('#control-page').classList.contains('active-page'))return;
+    if(!state.pressedKeys.has(e.key))return;
+    state.pressedKeys.delete(e.key);
+    sendControl({type:'key',action:'up',key:e.key,metaState:remoteMetaState(e)});
+    if(isRemoteKey(e.key))e.preventDefault();
+  },true);
+  function releaseRemoteKeys(){for(const key of state.pressedKeys){sendControl({type:'key',action:'up',key,metaState:0});}state.pressedKeys.clear();}
+  window.addEventListener('blur',releaseRemoteKeys);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseRemoteKeys();});
+  document.addEventListener('compositionend',e=>{if(remoteKeyTarget()&&e.data){sendControl({type:'text',text:e.data});}});
+  function isRemoteKey(k){return ['Enter','Backspace','Escape','Tab',' ','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown','Delete','Insert','Shift','Control','Alt','Meta','CapsLock','ContextMenu','PrintScreen','Pause',...Array.from({length:12},(_,i)=>`F${i+1}`)].includes(k)||k.length===1;}
 
-  $$('.tool-tab').forEach(b=>b.addEventListener('click',()=>{ $$('.tool-tab').forEach(x=>x.classList.toggle('active',x===b)); $$('.tool-panel').forEach(x=>x.classList.toggle('active',x.id===`panel-${b.dataset.tab}`)); if(b.dataset.tab==='apps')loadApps(); if(b.dataset.tab==='files')loadFiles(); }));
+  $$('.tool-tab').forEach(b=>b.addEventListener('click',()=>{ $$('.tool-tab').forEach(x=>x.classList.toggle('active',x===b)); $$('.tool-panel').forEach(x=>x.classList.toggle('active',x.id===`panel-${b.dataset.tab}`)); if(b.dataset.tab==='apps')loadApps(); if(b.dataset.tab==='files')loadFiles(); if(b.dataset.tab==='server')loadScrcpyServerInfo(); }));
   async function loadFiles(path=state.filePath){state.filePath=path;$('#file-path').textContent=path;$('#file-list').innerHTML='<div class="panel-empty">正在读取…</div>';try{const r=await api(`/api/files?serial=${encodeURIComponent(state.serial)}&path=${encodeURIComponent(path)}`);$('#file-list').innerHTML=(r.entries||[]).map(f=>`<div class="file-row"><div class="file-icon">${f.type==='dir'?'▰':'▤'}</div><div class="file-name" title="${esc(f.path)}">${esc(f.name)}</div>${f.type==='dir'?`<button class="file-action" data-enter="${esc(f.path)}">打开</button>`:`<button class="file-action" data-download="${esc(f.path)}">下载</button>`}</div>`).join('')||'<div class="panel-empty">此目录为空</div>';$$('[data-enter]').forEach(b=>b.onclick=()=>loadFiles(b.dataset.enter));$$('[data-download]').forEach(b=>b.onclick=()=>downloadRemote(b.dataset.download));}catch(e){$('#file-list').innerHTML=`<div class="panel-empty">${esc(e.message)}</div>`;}}
   $('#file-refresh').addEventListener('click',()=>loadFiles());
   $('#file-up').addEventListener('click',()=>{const up=state.filePath.replace(/\/$/,'').split('/').slice(0,-1).join('/')||'/';loadFiles(up);});
@@ -842,6 +1404,31 @@
   async function loadApps(){ $('#app-list').innerHTML='<div class="panel-empty">正在读取应用列表…</div>';try{const r=await api(`/api/apps?serial=${encodeURIComponent(state.serial)}`);$('#app-list').innerHTML=(r.apps||[]).map(p=>`<div class="app-row"><div class="app-package" title="${esc(p)}">${esc(p)}</div><button class="file-action" data-launch="${esc(p)}">启动</button></div>`).join('')||'<div class="panel-empty">没有发现第三方应用</div>';$$('[data-launch]').forEach(b=>b.onclick=async()=>{try{await api('/api/app/launch',{method:'POST',body:JSON.stringify({serial:state.serial,package:b.dataset.launch})});toast('启动命令已发送','success');}catch(e){toast(e.message,'error');}});}catch(e){$('#app-list').innerHTML=`<div class="panel-empty">${esc(e.message)}</div>`;}}
   $('#apps-refresh').addEventListener('click',loadApps);
   $('#apk-install').addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;const fd=new FormData();fd.append('serial',state.serial);fd.append('file',file);toast(`正在安装 ${file.name}…`);try{const r=await api('/api/apk/install',{method:'POST',body:fd});toast(r.message||'APK 安装完成','success');loadApps();}catch(err){toast(err.message,'error');}e.target.value='';});
+  async function loadScrcpyServerInfo(){
+    const box=$('#scrcpy-server-info');box.textContent='正在读取…';
+    try{const info=await api('/api/scrcpy-server/info');box.innerHTML=`<div class="file-row"><div class="file-name"><b>${esc(info.version)}</b><small>来源：${esc(info.source)} · SHA256：${esc(info.sha256||'未知')}</small></div></div>`;}
+    catch(err){box.textContent=err.message;}
+  }
+  $('#scrcpy-server-refresh').addEventListener('click',loadScrcpyServerInfo);
+  $('#scrcpy-server-check').addEventListener('click',async()=>{
+    const status=$('#scrcpy-server-status'),update=$('#scrcpy-server-update');status.textContent='正在查询官方 GitHub Release…';update.disabled=true;
+    try{const info=await api('/api/scrcpy-server/check');status.textContent=`官方最新：${info.latestVersion}；当前客户端：${info.currentVersion}。`+(info.compatible?'版本兼容，可以在线下载并校验。':'版本不兼容，必须先升级 GoMirror 客户端，不能单独替换 Server。');update.disabled=!info.compatible||!info.assetUrl||!info.sha256;}
+    catch(err){status.textContent=err.message;toast(err.message,'error');}
+  });
+  $('#scrcpy-server-update').addEventListener('click',async()=>{
+    const btn=$('#scrcpy-server-update'),status=$('#scrcpy-server-status');btn.disabled=true;status.textContent='正在下载官方 Server 并校验 SHA-256…';
+    try{const result=await api('/api/scrcpy-server/update',{method:'POST',body:JSON.stringify({})});status.textContent=`在线更新完成：${result.server.version}，SHA-256=${result.server.sha256}。新会话将使用该版本。`;await loadScrcpyServerInfo();toast('scrcpy-server 更新成功','success');}
+    catch(err){status.textContent=err.message;toast(err.message,'error');}
+    finally{btn.disabled=false;}
+  });
+  $('#scrcpy-server-upload').addEventListener('change',async e=>{
+    const file=e.target.files[0];if(!file)return;const fd=new FormData();fd.append('file',file);const status=$('#scrcpy-server-status');status.textContent=`正在上传并校验 ${file.name}…`;
+    try{const result=await api('/api/scrcpy-server/upload',{method:'POST',body:fd});status.textContent=`自定义 Server 已启用：${result.server.version}，SHA-256=${result.server.sha256}`;await loadScrcpyServerInfo();toast('自定义 Server 已启用','success');}
+    catch(err){status.textContent=err.message;toast(err.message,'error');}
+    e.target.value='';
+  });
+  $('#scrcpy-server-rollback').addEventListener('click',async()=>{if(!confirm('确定回滚到上一版自定义 scrcpy-server？'))return;try{const r=await api('/api/scrcpy-server/rollback',{method:'POST',body:JSON.stringify({})});$('#scrcpy-server-status').textContent=`已回滚：${r.server.version}`;await loadScrcpyServerInfo();toast('Server 回滚成功','success');}catch(err){$('#scrcpy-server-status').textContent=err.message;toast(err.message,'error');}});
+  $('#scrcpy-server-reset').addEventListener('click',async()=>{if(!confirm('确定删除自定义版本并恢复内置 scrcpy-server？'))return;try{const r=await api('/api/scrcpy-server/reset',{method:'POST',body:JSON.stringify({})});$('#scrcpy-server-status').textContent=`已恢复内置版本：${r.server.version}`;await loadScrcpyServerInfo();toast('已恢复内置 Server','success');}catch(err){$('#scrcpy-server-status').textContent=err.message;toast(err.message,'error');}});
   $('#shell-form').addEventListener('submit',async e=>{e.preventDefault();const input=$('#shell-command');const command=input.value.trim();if(!command)return;const out=$('#shell-output');out.textContent+=`\n\n$ ${command}\n执行中…`;out.scrollTop=out.scrollHeight;input.value='';try{const r=await api('/api/shell',{method:'POST',body:JSON.stringify({serial:state.serial,command})});out.textContent=out.textContent.replace('执行中…',r.output||'(命令执行完成，无输出)');}catch(err){out.textContent=out.textContent.replace('执行中…',`错误：${err.message}`);}out.scrollTop=out.scrollHeight;});
 
 (async () => {

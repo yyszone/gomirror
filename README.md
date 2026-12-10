@@ -1,15 +1,16 @@
 # gomirror
 
-基于 Go 的 Android 浏览器投屏与远程控制服务。服务端使用 ADB 管理设备，手机端使用官方 scrcpy-server / Android MediaCodec 编码 H.264，Go 只做视频和控制数据转发，浏览器优先通过 WebCodecs 低延迟解码；不支持 WebCodecs 或通过普通 HTTP 访问时，自动切换到内置 MSE/fMP4 播放器，使用浏览器原生 H.264 解码。
+基于 Go 的 Android 浏览器投屏与远程控制服务。服务端使用 ADB 管理设备，手机端使用官方 scrcpy-server / Android MediaCodec 编码 H.264，Go 只做视频、音频和控制数据转发，浏览器优先通过 WebCodecs 低延迟解码；不支持 WebCodecs 或通过普通 HTTP 访问时，自动切换到内置 MSE/fMP4 播放器，使用浏览器原生 H.264 解码。
 
 ## 设计目标
 
 - **多浏览器播放**：支持 WebCodecs 时使用低延迟解码；不支持 WebCodecs 或处于普通 HTTP 页面时，自动使用 MSE 原生 H.264 播放。服务端不进行视频转码。
 - **修复 ADB forward 端口冲突与视频头 EOF**：使用 `adb forward tcp:0` 让 ADB 自己分配空闲端口；启动 Android scrcpy-server 时明确启用 `tunnel_forward=true`，并轮询 `/proc/net/unix` 确认 `scrcpy_<会话ID>` 监听 socket 已就绪，再建立视频和控制连接；关闭会话时精确删除本次转发。
-- **首启自动准备 scrcpy-server**：首次投屏自动从官方 GitHub Release 下载 scrcpy-server v5.0.1，校验 SHA-256 后缓存并推送到手机。用户不需要手动下载或把 JAR 放进 ZIP。
+- **scrcpy-server 管理**：内置 scrcpy-server v5.0.1；管理面板可检查官方 Release、下载同协议版本并校验 GitHub SHA-256、上传同版本自定义构建、回滚上一版或恢复内置版。不同协议版本必须先升级 GoMirror 客户端，禁止单独替换不兼容的 Server。
 - **单个 Go 服务**：前后端静态资源嵌入 Go 程序；不需要 Node.js、FFmpeg、Docker 或独立视频服务。
 - **多设备**：自动发现 ADB USB/无线设备，设备卡片显示 IP、型号、Android 版本、分辨率和电量。
-- **常用控制**：触摸/拖动/滚轮、键盘输入、返回/主页/最近任务、电源、音量、通知栏、快捷设置、剪贴板、截图。
+- **常用控制**：触摸/拖动/滚轮、浏览器物理键盘事件注入、返回/主页/最近任务、电源、音量、通知栏、快捷设置、剪贴板、截图。
+- **手机声音回传**：scrcpy 音频通道使用 Opus 编码；电脑端安装 FFmpeg 后由服务端解码为 PCM，兼容 HTTP 局域网 Chrome，点击“♫”启用播放；没有 FFmpeg 时才回退到 WebCodecs。Android 11+ 支持系统音频采集，Android 10 及更早版本会自动退化为纯视频；Android 11 首次启动音频时需保持手机屏幕解锁。
 - **设备工具**：ADB Shell、文件浏览/上传/下载、APK 安装、第三方应用列表和启动。
 - **低内存**：视频通道逐帧读取，服务端不缓存整段视频；文件下载流式传输，上传按 32 MiB 内存阈值临时落盘。
 - **运行日志**：网页右上角可查看日志，记录 ADB 连接、投屏启动阶段、scrcpy-server 错误、控制操作、Shell 操作和 API 请求；日志持久化到 `data/logs/gomirror.log`，内存最多保留 500 条，文件超过 5 MiB 自动轮转。
@@ -26,10 +27,10 @@ gomirror/
 │   ├── app/                  # Git 版本号、构建信息
 │   ├── httpapi/              # HTTP API、登录鉴权、WebSocket 接入
 │   │   └── web/              # 浏览器页面、CSS、JavaScript（嵌入二进制）
-│   ├── scrcpy/               # scrcpy-server 自动下载、校验、部署、ADB 转发、控制协议
+│   ├── scrcpy/               # scrcpy-server 管理、校验、部署、ADB 转发、音视频/控制协议
 │   ├── stream/               # scrcpy H.264 流协议解析与帧转发
 │   └── opslog/               # 运行日志、文件轮转与操作记录
-├── scripts/                  # 运行包与源码包发布脚本
+├── scripts/                  # 运行包和源码包构建脚本
 ├── Makefile                  # 测试、交叉编译、版本注入、运行包/源码包打包
 ├── SOURCE_VERSION            # 无 .git 源码包的版本回退值
 ├── config.example.env        # 环境变量示例
@@ -249,40 +250,33 @@ adb devices -l
 
 不要随意执行 `adb forward --remove-all`，它会删除这台主机上其他工具正在使用的转发。
 
-## scrcpy-server 自动下载
+## scrcpy-server 管理
 
-项目不预置 `scrcpy-server`，也不需要把它放进发布 ZIP。
+项目内置 `scrcpy-server-v5.0.1`，首次投屏从内置资源释放到 `data/scrcpy/`，不要求运行服务器的主机首次联网。网页右侧 Server 面板提供：
 
-首次打开某台手机的投屏页面时，gomirror 会：
+1. 查询 GitHub 官方最新 Release 与当前 GoMirror 客户端协议版本。
+2. 在线下载当前客户端兼容版本的官方 Server，并校验 GitHub Release API 提供的 SHA-256 digest。
+3. 上传自定义 `scrcpy-server-v当前协议版本` JAR；上传文件会检查 ZIP/JAR 结构与大小。
+4. 保留上一版自定义文件，可回滚；也可恢复内置 Server。
 
-1. 下载官方 `scrcpy-server-v5.0.1` Release 文件。
-2. 校验 SHA-256：
-
-```text
-764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
-```
-
-3. 缓存到 `data/scrcpy/scrcpy-server-v5.0.1`。
-4. 通过 ADB 推送到手机 `/data/local/tmp/gomirror-scrcpy-server.jar`。
-5. 启动手机端 MediaCodec H.264 编码服务。
-
-下载地址：<https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-server-v5.0.1>。
-
-首次投屏需要运行 gomirror 的主机能访问 GitHub。之后使用缓存，无需重复下载。若 NAS 无法访问 GitHub，可在另一台可联网机器下载上述官方文件，放入 `data/scrcpy/` 对应文件名即可；程序仍会校验 SHA-256。
+**协议版本保护：** scrcpy 的客户端/服务端协议并非跨版本保证兼容。管理面板只允许启用与当前 GoMirror 客户端协议版本一致的 Server；若官方最新版本高于客户端版本，会提示先升级 GoMirror，不能单独替换手机端 JAR。已运行的投屏会话不热替换，新的会话才使用更新后的文件。
 
 ## 远程画质与带宽策略（0.1.15）
 
-投屏页面顶部可以随时切换三档策略；切换会重启当前 scrcpy 会话，设置保存在当前浏览器：
+投屏页面顶部可选择自动、极限省流、流畅、均衡和画质优先；切换会重启当前 scrcpy 会话，设置保存在当前浏览器：
 
 | 策略 | 普通 HTTP / IPv6（MSE） | HTTPS / localhost（WebCodecs） | 适用情况 |
 |---|---:|---:|---|
-| 流畅优先（默认） | 800 边长 / 45 FPS 上限 / 1.8 Mbps | 960 边长 / 60 FPS 上限 / 2.5 Mbps | 公网、手机网络、优先降低延迟和流量 |
+| 极限省流 | 640 边长 / 20 FPS 上限 / 0.8 Mbps | 640 边长 / 20 FPS 上限 / 0.9 Mbps | 弱网、移动热点、极低带宽 |
+| 流畅优先 | 800 边长 / 45 FPS 上限 / 1.8 Mbps | 960 边长 / 60 FPS 上限 / 2.5 Mbps | 公网、手机网络、优先降低延迟和流量 |
 | 均衡 | 1024 边长 / 30 FPS 上限 / 3.5 Mbps | 1280 边长 / 60 FPS 上限 / 6 Mbps | 日常远程控制 |
 | 画质优先 | 1600 边长 / 45 FPS 上限 / 7 Mbps | 1920 边长 / 60 FPS 上限 / 10 Mbps | 网络稳定、需要看清小字和细节 |
 
+自动模式会根据网络位置选择初始档位，并在单个浏览器观看时依据服务端 WebSocket 写入耗时、队列等待和丢帧情况连续两轮下调画质；网络持续稳定后再逐级恢复。多浏览器同时观看时不自动下调共享编码参数，避免单个慢客户端影响其他观看者。手动选择档位后关闭自动调节。
+
 以上数值是手机端编码上限，不代表设备一定达到目标帧率。实际帧率由 Android 屏幕刷新/画面变化、手机 MediaCodec 编码器、浏览器解码器及网络共同决定。低码率档位主要减少数据量和编码/传输压力，不会凭空提高手机屏幕刷新率。
 
-**流量换算：** 500 KB/s 大约是 4 Mbps（不含少量协议开销），与此前 MSE“均衡”档 3.5 Mbps 的量级接近。切到“流畅优先”后，目标码率上限约 1.8 Mbps，理论视频数据约 225 KB/s；“画质优先”约 7 Mbps，理论约 875 KB/s。实测流量会随画面复杂度和设备编码器变化。
+**流量换算：** 500 KB/s 大约是 4 Mbps（不含少量协议开销），与此前 MSE“均衡”档 3.5 Mbps 的量级接近。切到“极限省流”后，目标码率上限约 0.9 Mbps；切到“流畅优先”后，目标码率上限约 1.8 Mbps，理论视频数据约 225 KB/s；“画质优先”约 7 Mbps，理论约 875 KB/s。实测流量会随画面复杂度和设备编码器变化。
 
 服务器端默认上限为 1920 / 60 FPS / 10 Mbps，也可用命令行进一步限制，例如：
 
@@ -309,6 +303,7 @@ adb devices -l
 
 - **自动选择解码方式**：在 HTTPS 或 localhost 环境且浏览器支持 WebCodecs 时，使用低延迟 WebCodecs；缺少 WebCodecs、通过普通 HTTP 访问时，自动使用内置 `mse-player.js` 将 H.264 Annex-B 帧封装为 fMP4 分片，再交给浏览器原生 Media Source Extensions（MSE）播放。
 - **移动浏览器**：MSE 路径使用 `<video playsinline>`，并针对 iOS 优先检测 `ManagedMediaSource`；视频元素只负责解码显示，独立透明触控层接收 Pointer Events / Touch Events，避免部分手机浏览器的原生视频层吞掉点击和滑动。触控通过 scrcpy 原生控制通道发送，并按视频实际显示矩形换算坐标。若浏览器阻止自动播放，首次触摸会尝试启动播放。
+- **音频兼容**：优先使用电脑端 FFmpeg 解码 Opus 并向浏览器传输 PCM，绕过 WebCodecs 安全上下文限制；用户点击音符按钮启动 Web Audio，绕过浏览器自动播放限制。未安装 FFmpeg 时才尝试 WebCodecs，因此 HTTP 局域网建议安装 FFmpeg。
 - **浏览器范围**：建议使用仍在维护的 Chrome、Edge、Firefox、Safari 或基于 Chromium 的手机浏览器，并且系统需提供 H.264 解码。极旧浏览器、禁用了 MSE/H.264 的浏览器或精简 WebView 仍可能不支持，不能保证所有浏览器都能播放。
 - 本机访问 `http://127.0.0.1:17890` 可使用 WebCodecs 的 localhost 安全上下文例外；普通 HTTP 的 IPv4/IPv6 局域网或公网访问将自动尝试 MSE 兼容播放。兼容播放器会在两帧快速到达时批量提交；只有一帧时最多等待约 22ms 后提交，避免 scrcpy 屏幕变化驱动编码时静止画面更新被滞留在缓冲队列。
 - **WebSocket 保活与自动恢复**：服务端每 20 秒发送 WebSocket Ping，浏览器网络栈自动回 Pong；读取超时放宽至 75 秒，不再仅依赖可能被手机系统降频的 JavaScript 定时器。网络异常关闭（1001/1006/1011）时，网页最多自动重连 5 次；重连期间清除旧帧，避免静态截图被误认为实时画面。
@@ -343,8 +338,11 @@ server {
 ## 已知范围
 
 - 目前使用 scrcpy v5.0.1 的 H.264 视频通道和原生控制协议。
-- 已实现单指触控、拖动、滚动、键盘、文本、快捷按键、剪贴板、文件、APK、应用和 Shell。
-- 当前未实现音频回传、摄像头投屏、UHID 键鼠模拟、多指手势编辑器和多机群控。
+- 已实现单指触控、拖动、滚动、浏览器物理键盘事件转 Android 按键、文本、快捷按键、剪贴板、文件、APK、应用和 Shell。
+- 剪贴板支持手动双向操作；开启“双向自动同步”后，会在浏览器权限允许时轮询电脑剪贴板并同步手机剪贴板。Ctrl+V 可直接读取电脑剪贴板并粘贴到手机。该能力要求 HTTPS/localhost 和浏览器 Clipboard API 授权。
+- 浏览器键盘输入支持常见功能键和输入法组合文本；这属于 Android 按键/文本注入，不等同于 USB UHID 键盘设备模拟。
+- 带声音录屏直接复用当前 ADB + scrcpy H.264/Opus 音视频流，在电脑端通过 FFmpeg 合成 MP4；手机不安装任何 App，也不调用 `screenrecord`。
+- 当前仍未实现摄像头投屏、真正的 USB UHID 键鼠模拟、多指手势编辑器和多机群控。
 - 同一台手机使用一个共享 scrcpy 上游会话，允许多个浏览器同时订阅视频并共享控制通道；各浏览器有独立的有界发送队列，慢客户端不会拖慢其他窗口。
 
 ## 第三方组件与许可
@@ -436,7 +434,24 @@ GoMirror 使用原生 WebSocket 传输 H.264 视频，控制命令继续复用�
 
 浏览器端同样限制解码队列；恢复网络后会从下一关键帧继续解码。WebSocket 自动重连采用带随机抖动的指数退避，最长间隔 30 秒。需要更清晰画面时可手动选择“均衡”或“画质优先”；该设置是设备级共享设置，会影响同一设备的其他观看窗口。
 
-## 重置密码例子
-```bash
-./dist/gomirror-linux-amd64   -data /home/yys/gomirror/data   -reset-token
-```
+
+## ADB + scrcpy 带声音录屏
+
+GoMirror 录屏直接复用当前投屏的 scrcpy 音视频通道，不在手机上安装录屏 App，也不使用 `adb shell screenrecord`。视频使用 scrcpy 原始 H.264 帧，系统声音使用 scrcpy 原始 Opus 包；电脑端将两路数据临时写入本地，再调用 FFmpeg 合成为 MP4。录屏不会经过浏览器画面采集，避免浏览器标签切换、窗口遮挡和网络抖动影响录制画质。
+
+使用要求：
+1. 先连接手机并启动 GoMirror 投屏，等待视频和系统音频通道就绪。
+2. 在电脑上安装 FFmpeg，并确保 `ffmpeg` 命令位于 PATH。
+3. 点击“开始录屏”，录制期间可以继续操作手机；点击“停止并合成”后，GoMirror 在电脑端合成 MP4 并保存到 `data/recordings/`。
+4. 录屏文件可在页面历史列表下载。失败原因会写入 GoMirror 运行日志（`data/logs/gomirror.log`），页面也会显示错误。
+
+注意：scrcpy 系统音频支持 Android 11 及以上；Android 11 启动时需要保持手机屏幕解锁，Android 10 及以下不能捕获系统声音。某些应用可以禁止音频采集。录屏直接记录服务端收到的编码流，画面编码由手机完成，FFmpeg 只负责封装/音频转码。
+
+
+### v0.1.22 音频与剪贴板兼容性修复
+
+- 浏览器音频优先使用电脑端 FFmpeg 将 scrcpy Opus 解码为 PCM，再通过 Web Audio 播放；不再要求 Chrome 暴露 WebCodecs AudioDecoder，因此普通 HTTP 局域网访问也能播放系统声音。
+- 电脑端需要安装 FFmpeg（Debian/Ubuntu：`sudo apt install ffmpeg`）。
+- Ctrl+V 改为捕获 Chrome 原生 `paste` 事件，不再拦截后强制调用 `navigator.clipboard.readText()`；HTTP 局域网环境也可通过用户主动按键粘贴到手机。
+- 双向自动剪贴板同步仍受 Chrome 安全上下文限制；请用 HTTPS 或 localhost。
+- 录屏合成后额外检查音频电平；如果音轨存在但全程静音，网页会显示告警并写入服务端日志。Android 11 必须在手机屏幕解锁时启动 scrcpy。
