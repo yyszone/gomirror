@@ -104,3 +104,51 @@ help:
 	'make source-package  生成不含二进制/依赖的源码 ZIP' \
 	'make clean           删除 build/ 和 dist/' \
 	'make help            显示帮助'
+
+
+# ============================================================
+# Gouia 组件更新包
+# ============================================================
+
+GOUIA_DIR ?= ../gouia
+COMPONENT_UPLOADER := $(GOUIA_DIR)/bin/component-upload
+COMPONENT_VERSION := $(VERSION)
+
+.PHONY: components-package components-upload components-upload-all
+
+# 构建三个 Linux 平台并生成 Gouia 组件包
+components-package: linux linux-arm32 linux-arm64
+	@chmod +x scripts/package-components.sh
+	@bash ./scripts/package-components.sh "$(COMPONENT_VERSION)"
+
+# 确保 Gouia 上传器已经编译
+$(COMPONENT_UPLOADER):
+	@$(MAKE) -C "$(GOUIA_DIR)" uploader
+
+# 单个平台上传
+components-upload: components-package $(COMPONENT_UPLOADER)
+	@"$(COMPONENT_UPLOADER)" \
+		-env "$(GOUIA_DIR)/.env.storage" \
+		-component gomirror \
+		-platform linux-amd64 \
+		-kind tar.gz \
+		-file dist/components/gomirror-linux-amd64.tar.gz \
+		-version "$(COMPONENT_VERSION)"
+	@"$(COMPONENT_UPLOADER)" \
+		-env "$(GOUIA_DIR)/.env.storage" \
+		-component gomirror \
+		-platform linux-arm64 \
+		-kind tar.gz \
+		-file dist/components/gomirror-linux-arm64.tar.gz \
+		-version "$(COMPONENT_VERSION)"
+	@"$(COMPONENT_UPLOADER)" \
+		-env "$(GOUIA_DIR)/.env.storage" \
+		-component gomirror \
+		-platform linux-arm \
+		-kind tar.gz \
+		-file dist/components/gomirror-linux-arm.tar.gz \
+		-version "$(COMPONENT_VERSION)"
+
+components-upload-all: components-upload
+	@echo "[GoMirror] Gouia 组件发布完成，版本=$(COMPONENT_VERSION)"
+

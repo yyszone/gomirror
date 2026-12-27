@@ -455,3 +455,100 @@ GoMirror 录屏直接复用当前投屏的 scrcpy 音视频通道，不在手机
 - Ctrl+V 改为捕获 Chrome 原生 `paste` 事件，不再拦截后强制调用 `navigator.clipboard.readText()`；HTTP 局域网环境也可通过用户主动按键粘贴到手机。
 - 双向自动剪贴板同步仍受 Chrome 安全上下文限制；请用 HTTPS 或 localhost。
 - 录屏合成后额外检查音频电平；如果音轨存在但全程静音，网页会显示告警并写入服务端日志。Android 11 必须在手机屏幕解锁时启动 scrcpy。
+
+
+
+## 通过 Gouia 发布组件更新包
+
+GoMirror 支持通过 Gouia 组件更新系统发布 Linux 版本。组件更新包支持以下架构：
+
+| 平台 | 架构 |
+|---|---|
+| `linux-amd64` | Linux x86_64 |
+| `linux-arm64` | Linux ARM64 |
+| `linux-arm` | Linux ARM32（ARMv7） |
+
+### 1. 发布前准备
+
+确保 GoMirror 和 Gouia 项目位于同级目录：
+
+```text
+~/gomirror/
+~/gouia/
+```
+
+确保 Gouia 项目已经配置存储凭据：
+
+```text
+~/gouia/.env.storage
+```
+
+确保 Gouia 组件上传器已经编译：
+
+```bash
+cd ~/gouia
+make uploader
+```
+
+### 2. 上传组件
+
+在 GoMirror 项目目录执行：
+
+```bash
+cd ~/gomirror
+make components-upload
+```
+
+该命令会自动完成：
+
+1. 编译 Linux AMD64、ARM64、ARMv7 三个平台的 GoMirror。
+2. 生成对应的 `.tar.gz` 组件更新包。
+3. 调用 Gouia 的 `component-upload` 上传工具。
+4. 上传三个平台的组件文件和 `manifest.json`。
+
+组件版本使用 GoMirror 当前的 `VERSION`，例如 `0.1.17`。
+
+### 3. 组件安装目录
+
+Gouia 在 Linux 系统上将 GoMirror 安装到：
+
+```text
+/root/gomirror/
+```
+
+更新采用增量覆盖方式，只替换组件包中包含的文件，不清空整个目录。
+
+GoMirror 的持久化数据保存在 `data/` 目录，包括：
+
+- `data/auth.json`
+- `data/sessions.json`
+- `data/logs/`
+- `data/scrcpy/`
+- `data/recordings/`
+
+组件更新包不包含 `data/`，更新时会保留这些数据。
+
+### 4. 手动启动服务
+
+组件更新只负责安装文件，不会自动启动、停止或重启 GoMirror。
+
+需要使用新版本时，手动执行：
+
+```bash
+cd /root/gomirror
+./gomirror -listen :17890
+```
+
+**注意：** 如果 GoMirror 已经在运行，更新可执行文件不会自动切换正在运行的进程。需要手动重启服务后，新版本才会生效。
+
+### 5. 单独更新 GoMirror
+
+在 Gouia Linux 设备上执行：
+
+```bash
+./gouia -component gomirror
+```
+
+该命令只检查和更新 GoMirror，不更新 Gouia 主程序、GouiaOCR 或 GoReport。
+
+
